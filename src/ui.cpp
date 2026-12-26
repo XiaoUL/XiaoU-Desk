@@ -195,7 +195,8 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
                 const std::vector<TabLabel>& tabs,
                 const std::vector<Tile>& tiles,
                 int hoverIndex, int dragIndex, bool dropActive,
-                int tabBtnHover, float pulse, int landTile, float landP) {
+                int tabBtnHover, float pulse, int landTile, float landP,
+                int scrollTop, int totalRows, int visibleRows) {
     using namespace Gdiplus;
     const Theme t = theme_for(themeIndex, customColor, useCustom);
     const int bw = w - SHADOW;
@@ -413,6 +414,26 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
                 g.DrawString(l2.c_str(), (int)l2.size(), &labelFont,
                     RectF(line2.X + 0.6f, line2.Y + 0.8f, line2.Width, line2.Height), &sf, &shadowBrush);
             g.DrawString(l2.c_str(), (int)l2.size(), &labelFont, line2, &sf, useBrush);
+        }
+    }
+
+    // Scroll indicator: more icon rows exist than fit; the wheel moves through them.
+    if (!collapsed && totalRows > visibleRows && visibleRows > 0) {
+        int trackTop = content_top(tabCount) + PAD_Y + S(2);
+        int trackH = bh - trackTop - PAD_BOTTOM - S(2);
+        if (trackH > S(20)) {
+            int barW = std::max(3, S(4));
+            int barX = bw - PAD_X + S(3);
+            SolidBrush track(Color(t.dark ? 32 : 46, 255, 255, 255));
+            fill_rounded(g, barX, trackTop, barW, trackH, barW / 2, track);
+            int thumbH = std::max(S(24), trackH * visibleRows / totalRows);
+            int denom = std::max(1, totalRows - visibleRows);
+            int thumbY = trackTop + (int)((trackH - thumbH) * (long long)scrollTop / denom);
+            SolidBrush thumb(Color(t.dark ? 120 : 145,
+                (BYTE)((t.accent >> 16) & 0xFF), (BYTE)((t.accent >> 8) & 0xFF),
+                (BYTE)(t.accent & 0xFF)));
+            fill_rounded(g, barX - S(1), thumbY, barW + S(2), thumbH,
+                         (barW + S(2)) / 2, thumb);
         }
     }
 

@@ -31,7 +31,7 @@
 #define IDC_LAUNCH     1008
 
 static const wchar_t* APP_NAME  = L"XiaoU Desk";
-static const wchar_t* APP_VER   = L"1.2.1";
+static const wchar_t* APP_VER   = L"1.2.2";
 static const wchar_t* PUBLISHER = L"XiaoU Studio";
 static const wchar_t* UNINST_KEY =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XiaoU Desk";
@@ -309,7 +309,7 @@ static void paint(HDC hdc) {
     SolidBrush white(Color(255, 255, 255, 255));
     SolidBrush pale(Color(220, 235, 245, 255));
     g.DrawString(L"XiaoU Desk", -1, &f1, PointF(100, 30), &white);
-    g.DrawString(L"\u5c0fU\u684c\u9762  \u00b7  v1.2.1  \u00b7  by XiaoU Studio",
+    g.DrawString(L"\u5c0fU\u684c\u9762  \u00b7  v1.2.2  \u00b7  by XiaoU Studio",
                   -1, &f2, PointF(102, 62), &pale);
 
     Font fs(L"Microsoft YaHei UI", 10.0f, FontStyleRegular, UnitPixel);
@@ -544,7 +544,7 @@ static void paint_uninstall(HDC hdc) {
     SolidBrush white(Color(255, 255, 255, 255));
     SolidBrush pale(Color(220, 235, 245, 255));
     g.DrawString(L"卸载 XiaoU Desk", -1, &f1, PointF(90, 28), &white);
-    g.DrawString(L"v1.2.1  ·  by XiaoU Studio", -1, &f2, PointF(92, 58), &pale);
+    g.DrawString(L"v1.2.2  ·  by XiaoU Studio", -1, &f2, PointF(92, 58), &pale);
 
     SolidBrush card(Color(255, 255, 255, 255));
     GraphicsPath cp; rounded(cp, 28, 122, UW - 56, 116, 12);

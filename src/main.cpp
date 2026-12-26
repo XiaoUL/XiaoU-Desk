@@ -77,6 +77,7 @@ struct Frame {
     int landTile = -1;        // tile currently playing the "drop in" animation
     float landP = 1.0f;
     DWORD landT0 = 0;
+    int scrollRow = 0;        // top visible row of the virtual grid (wheel scrolling)
 };
 
 // Dragging a tab out of a stacked frame (browser-style tab tear-off).
@@ -184,19 +185,32 @@ static SIZE frame_size(const FrameCfg& fr) {
     return { ui::frame_width(fr.cols), h };
 }
 
+// The grid has `fr.rows` VISIBLE rows and `layout_rows()` virtual rows: every
+// icon gets a real cell even when there are more icons than visible cells, and
+// the wheel scrolls through the extra rows instead of growing the window.
+static int layout_rows(const DeskGroup& g, const FrameCfg& fr) {
+    int need = ((int)g.items.size() + fr.cols - 1) / fr.cols;
+    return std::max(fr.rows, need);
+}
+
+static int scroll_limit(const FrameCfg& fr, const DeskGroup& g) {
+    return std::max(0, layout_rows(g, fr) - fr.rows);
+}
+
 static void auto_layout(DeskGroup& g, const FrameCfg& fr) {
-    std::vector<std::vector<bool>> used(fr.rows, std::vector<bool>(fr.cols, false));
+    int lr = layout_rows(g, fr);
+    std::vector<std::vector<bool>> used(lr, std::vector<bool>(fr.cols, false));
     std::vector<int> autoItems;
     for (size_t i = 0; i < g.items.size(); ++i) {
         const DeskItem& it = g.items[i];
-        if (it.col >= 0 && it.col < fr.cols && it.row >= 0 && it.row < fr.rows)
+        if (it.col >= 0 && it.col < fr.cols && it.row >= 0 && it.row < lr)
             used[it.row][it.col] = true;
         else
             autoItems.push_back((int)i);
     }
     for (int idx : autoItems) {
         bool placed = false;
-        for (int r = 0; r < fr.rows && !placed; ++r)
+        for (int r = 0; r < lr && !placed; ++r)
             for (int c = 0; c < fr.cols && !placed; ++c)
                 if (!used[r][c]) {
                     g.items[idx].col = c; g.items[idx].row = r;
@@ -207,17 +221,20 @@ static void auto_layout(DeskGroup& g, const FrameCfg& fr) {
 }
 
 static std::vector<ui::Tile> tiles_for(const DeskGroup& g, const FrameCfg& fr,
-                                       std::vector<int>* indexMap = nullptr) {
+                                       std::vector<int>* indexMap = nullptr,
+                                       int scrollRow = 0) {
     std::vector<ui::Tile> tiles;
     if (indexMap) indexMap->clear();
     for (size_t i = 0; i < g.items.size(); ++i) {
         const DeskItem& it = g.items[i];
-        if (it.col < 0 || it.col >= fr.cols || it.row < 0 || it.row >= fr.rows) continue;
+        if (it.col < 0 || it.col >= fr.cols || it.row < 0) continue;
+        int viewRow = it.row - scrollRow;          // real row -> visible row
+        if (viewRow < 0 || viewRow >= fr.rows) continue;
         ui::Tile t;
         std::wstring p = desk::utf8_to_wide(it.path);
         t.label = desk::display_name(p);
         t.icon = desk::icon_for(p);
-        t.col = it.col; t.row = it.row;
+        t.col = it.col; t.row = viewRow;
         tiles.push_back(t);
         if (indexMap) indexMap->push_back((int)i);
     }
@@ -230,7 +247,7 @@ static int tile_at(const Frame& f, POINT local, std::vector<int>* indexMap = nul
     if (gi < 0 || fr.collapsed) return -1;
     const DeskGroup& g = gCfg.groups[gi];
     std::vector<int> map;
-    auto tiles = tiles_for(g, fr, &map);
+    auto tiles = tiles_for(g, fr, &map, f.scrollRow);
     int tabCount = (int)fr.tabs.size();
     for (size_t i = 0; i < tiles.size(); ++i) {
         RECT r = ui::tile_rect(tiles[i].col, tiles[i].row, tabCount);
@@ -270,7 +287,7 @@ static void redraw(Frame& f) {
     std::vector<int> map;
     std::vector<ui::Tile> tiles;
     if (gi >= 0) {
-        tiles = tiles_for(gCfg.groups[gi], fr, &map);
+        tiles = tiles_for(gCfg.groups[gi], fr, &map, f.scrollRow);
         for (size_t i = 0; i < map.size(); ++i) {
             if (map[i] == f.hoverIndex) hover = (int)i;
             if (map[i] == f.dragIndex && f.dragActive) drag = (int)i;
@@ -282,17 +299,22 @@ static void redraw(Frame& f) {
         swprintf(tail, 32, L"  ·  %d 个分类", (int)fr.tabs.size());
         title += tail;
     }
+    int totalRows = gi >= 0 ? layout_rows(gCfg.groups[gi], fr) : fr.rows;
     ui::paint_layered(f.hwnd, s.cx, s.cy, [&](HDC hdc) {
         ui::draw_frame(hdc, s.cx, s.cy, title, fr.theme, fr.custom_color, fr.use_custom,
                        fr.opacity, fr.collapsed, tab_labels(fr), tiles,
                        hover, drag, f.dropActive, f.tabBtnHover,
-                       f.pulse, f.landTile, f.landP);
+                       f.pulse, f.landTile, f.landP,
+                       f.scrollRow, totalRows, fr.rows);
     });
 }
 
 static void position_frame(Frame& f) {
     if (f.frameIndex >= (int)gCfg.frames.size()) return;
     const FrameCfg& fr = gCfg.frames[f.frameIndex];
+    int gi = active_tab_group(fr);
+    if (gi >= 0)
+        f.scrollRow = std::clamp(f.scrollRow, 0, scroll_limit(fr, gCfg.groups[gi]));
     SIZE s = frame_size(fr);
     SetWindowPos(f.hwnd, nullptr, fr.x, fr.y, s.cx, s.cy,
                  SWP_NOACTIVATE | SWP_NOZORDER);
@@ -310,14 +332,6 @@ static void fit_rows(FrameCfg& fr) {
     int n = (int)gCfg.groups[gi].items.size();
     fr.rows = std::clamp((n + fr.cols - 1) / fr.cols, 2, maxRows);
     auto_layout(gCfg.groups[gi], fr);
-}
-
-static void ensure_capacity(FrameCfg& fr, DeskGroup& g) {
-    int capacity = fr.cols * fr.rows;
-    while ((int)g.items.size() > capacity && fr.rows < 12) {
-        ++fr.rows;
-        capacity = fr.cols * fr.rows;
-    }
 }
 
 static Frame* frame_by_index(int fi) {
@@ -537,8 +551,9 @@ static void animate_landing(int fi, int gi) {
     pulse_frame(fi);
     int last = (int)gCfg.groups[gi].items.size() - 1;
     if (last < 0) return;
+    Frame* f = frame_by_index(fi);
     std::vector<int> map;
-    auto tiles = tiles_for(gCfg.groups[gi], gCfg.frames[fi], &map);
+    auto tiles = tiles_for(gCfg.groups[gi], gCfg.frames[fi], &map, f ? f->scrollRow : 0);
     for (size_t i = 0; i < map.size(); ++i)
         if (map[i] == last) { land_tile(fi, (int)i); break; }
 }
@@ -561,7 +576,6 @@ static void add_paths(int fi, const std::vector<std::wstring>& paths) {
         changed = true;
     }
     if (!changed) return;
-    ensure_capacity(fr, g);
     auto_layout(g, fr);
     save_config(gCfg);
     Frame* f = frame_by_index(fi);
@@ -925,17 +939,19 @@ static void move_item_to_group(int srcGroup, int itemIndex, int dstGroup, POINT 
             if (t == dstGroup) { dstFrame = (int)j; tabCount = (int)gCfg.frames[j].tabs.size(); }
     if (dstFrame >= 0) {
         FrameCfg& fr = gCfg.frames[dstFrame];
+        Frame* tf = frame_by_index(dstFrame);
+        int sr = tf ? tf->scrollRow : 0;
         if (local.x >= 0 && local.y >= 0) {
             POINT c = cell_at(local, tabCount);
             if (c.x >= 0 && c.x < fr.cols && c.y >= 0 && c.y < fr.rows) {
+                int realRow = c.y + sr;
                 bool occupied = false;
                 for (const auto& it : gCfg.groups[dstGroup].items)
-                    if (it.col == c.x && it.row == c.y) occupied = true;
-                if (!occupied) { di.col = c.x; di.row = c.y; }
+                    if (it.col == c.x && it.row == realRow) occupied = true;
+                if (!occupied) { di.col = c.x; di.row = realRow; }
                 else { di.col = -1; di.row = -1; }
             } else { di.col = -1; di.row = -1; }
         } else { di.col = -1; di.row = -1; }
-        ensure_capacity(fr, gCfg.groups[dstGroup]);
         auto_layout(gCfg.groups[dstGroup], fr);
         fit_rows(fr);
     }
@@ -959,16 +975,18 @@ static void finish_drop(int dstFrame, int tabIndex, POINT local) {
         g.items.erase(std::remove_if(g.items.begin(), g.items.end(),
             [&](const DeskItem& it) { return it.path == u; }), g.items.end());
     DeskItem di; di.path = u;
+    Frame* tf = frame_by_index(dstFrame);
+    int sr = tf ? tf->scrollRow : 0;
     POINT c = cell_at(local, (int)fr.tabs.size());
     bool occupied = false;
     if (c.x >= 0 && c.x < fr.cols && c.y >= 0 && c.y < fr.rows) {
+        int realRow = c.y + sr;
         for (const auto& it : gCfg.groups[dstGroup].items)
-            if (it.col == c.x && it.row == c.y) occupied = true;
-        if (!occupied) { di.col = c.x; di.row = c.y; }
+            if (it.col == c.x && it.row == realRow) occupied = true;
+        if (!occupied) { di.col = c.x; di.row = realRow; }
     }
     gCfg.groups[dstGroup].items.push_back(di);
     fr.active = tabIndex;
-    ensure_capacity(fr, gCfg.groups[dstGroup]);
     auto_layout(gCfg.groups[dstGroup], fr);
     fit_rows(fr);
     gDrop.active = false;
@@ -1042,7 +1060,7 @@ static void handle_menu_command(int id) {
                 auto_layout(gCfg.groups[gi], fr);
                 save_config(gCfg);
                 Frame* f = frame_by_index(gMenuFrame);
-                if (f) position_frame(*f);
+                if (f) { f->scrollRow = 0; position_frame(*f); }
             }
         }
         break;
@@ -1232,6 +1250,18 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return HTCLIENT;
     }
+    case WM_MOUSEWHEEL: {
+        if (gi < 0 || fr.collapsed) return 0;
+        int lim = scroll_limit(fr, gCfg.groups[gi]);
+        int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        int ns = std::clamp(f->scrollRow + (delta > 0 ? -1 : 1), 0, lim);
+        if (ns != f->scrollRow) {
+            f->scrollRow = ns;
+            f->hoverIndex = -1;
+            redraw(*f);
+        }
+        return 0;
+    }
     case WM_ENTERSIZEMOVE:
         gDraggingWindow = true;
         gLastSnap = SnapResult{};
@@ -1380,8 +1410,15 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (f->resizing) {
             int dx = local.x - f->resizeStart.x;
             int dy = local.y - f->resizeStart.y;
-            int cols = std::clamp(f->startCols + (dx + ui::CELL_W / 2) / ui::CELL_W, 1, 10);
-            int rows = std::clamp(f->startRows + (dy + ui::CELL_H / 2) / ui::CELL_H, 1, 12);
+            // Never let the frame grow past the screen edges (its top-left is
+            // fixed, so growing rows/cols only extends down/right).
+            int sw = (int)GetSystemMetrics(SM_CXSCREEN);
+            int sh = (int)GetSystemMetrics(SM_CYSCREEN);
+            int overhead = ui::content_top(tabCount) + ui::PAD_Y + ui::PAD_BOTTOM + ui::SHADOW;
+            int maxCols = std::clamp((sw - fr.x - ui::PAD_X * 2 - ui::SHADOW) / ui::CELL_W, 1, 10);
+            int maxRows = std::clamp((sh - fr.y - overhead) / ui::CELL_H, 1, 12);
+            int cols = std::clamp(f->startCols + (dx + ui::CELL_W / 2) / ui::CELL_W, 1, maxCols);
+            int rows = std::clamp(f->startRows + (dy + ui::CELL_H / 2) / ui::CELL_H, 1, maxRows);
             if (cols != fr.cols || rows != fr.rows) {
                 fr.cols = cols; fr.rows = rows;
                 if (gi >= 0) auto_layout(gCfg.groups[gi], fr);
@@ -1432,6 +1469,7 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ReleaseCapture();
             if (t >= 0 && t < (int)fr.tabs.size()) {
                 fr.active = t;
+                f->scrollRow = 0;
                 fit_rows(fr);
                 save_config(gCfg);
                 position_frame(*f);
@@ -1708,7 +1746,6 @@ static void classify_all() {
     }
     for (auto& fr : gCfg.frames)
         for (int gi : fr.tabs) {
-            ensure_capacity(fr, gCfg.groups[gi]);
             auto_layout(gCfg.groups[gi], fr);
         }
     save_config(gCfg);
@@ -1777,6 +1814,21 @@ static void open_settings() {
 // Tray / main message-only window
 // ---------------------------------------------------------------------------
 static LRESULT CALLBACK MouseHookProc(int code, WPARAM wp, LPARAM lp) {
+    if (code >= 0 && wp == WM_MOUSEWHEEL) {
+        // Layered popup frames never take focus, so Windows may not deliver
+        // WM_MOUSEWHEEL to them. Route wheel input under the cursor ourselves.
+        MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lp;
+        HWND h = WindowFromPoint(ms->pt);
+        wchar_t cls[64]{};
+        if (h) GetClassNameW(h, cls, 64);
+        if (wcscmp(cls, L"DesktopButlerNativeFrame") == 0) {
+            POINT p = ms->pt; ScreenToClient(h, &p);
+            PostMessageW(h, WM_MOUSEWHEEL,
+                         MAKEWPARAM(0, (short)HIWORD(ms->mouseData)),
+                         MAKELPARAM(p.x, p.y));
+            return 1;
+        }
+    }
     if (code >= 0 && wp == WM_LBUTTONDOWN) {
         MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lp;
         DWORD now = GetTickCount();
