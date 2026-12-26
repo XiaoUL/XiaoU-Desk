@@ -572,7 +572,7 @@ static void first_run_setup() {
     gCfg = default_config();
     auto files = desk::enum_desktop_files();
     for (const auto& p : files) {
-        int gi = classify_group(desk::display_name(p), gCfg);
+        int gi = classify_group(desk::display_name(p), desk::classify_evidence(p), gCfg);
         if (gi < 0) gi = (int)gCfg.groups.size() - 1;
         DeskItem di; di.path = desk::wide_to_utf8(p);
         gCfg.groups[gi].items.push_back(di);
@@ -1670,10 +1670,36 @@ static void classify_all() {
         for (const auto& q : all) if (q == p) { found = true; break; }
         if (!found) all.push_back(p);
     }
-    for (const auto& p : all) {
-        int gi = classify_group(desk::display_name(p), gCfg);
-        if (gi < 0) gi = 0;
-        DeskItem di; di.path = desk::wide_to_utf8(p);
+    int fallbackGroup = -1;
+    for (size_t gi = 0; gi < gCfg.groups.size(); ++gi)
+        if (gCfg.groups[gi].keywords.empty() && fallbackGroup < 0) fallbackGroup = (int)gi;
+
+    std::vector<int> picks(all.size(), -1);
+    std::vector<std::wstring> unknownNames;
+    std::vector<size_t> unknownAt;
+    for (size_t i = 0; i < all.size(); ++i) {
+        picks[i] = classify_group(desk::display_name(all[i]),
+                                 desk::classify_evidence(all[i]), gCfg);
+        if (picks[i] == fallbackGroup && gCfg.ai.enabled) {
+            unknownNames.push_back(desk::display_name(all[i]));
+            unknownAt.push_back(i);
+        }
+    }
+    // Only items no local rule matched are sent to the optional model.
+    if (!unknownNames.empty()) {
+        std::vector<std::string> gnames;
+        for (const auto& g : gCfg.groups) gnames.push_back(g.name);
+        auto guesses = ai_classify(unknownNames, gnames, gCfg.ai);
+        for (size_t k = 0; k < guesses.size() && k < unknownAt.size(); ++k) {
+            if (guesses[k].empty()) continue;
+            for (size_t gi = 0; gi < gCfg.groups.size(); ++gi)
+                if (gCfg.groups[gi].name == guesses[k]) { picks[unknownAt[k]] = (int)gi; break; }
+        }
+    }
+    for (size_t i = 0; i < all.size(); ++i) {
+        int gi = picks[i];
+        if (gi < 0 || gi >= (int)gCfg.groups.size()) gi = 0;
+        DeskItem di; di.path = desk::wide_to_utf8(all[i]);
         gCfg.groups[gi].items.push_back(di);
     }
     for (auto& fr : gCfg.frames)

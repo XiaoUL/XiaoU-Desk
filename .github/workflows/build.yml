@@ -35,8 +35,8 @@ jobs:
         run: >-
           g++ -std=c++17 -O2 -municode -mwindows -static
           -o XiaoUDesk.exe
-          src/main.cpp src/desktop.cpp src/config.cpp src/ui.cpp src/settings.cpp src/app_res.o
-          -lgdiplus -lcomctl32 -lshell32 -lole32 -lcomdlg32 -luuid
+          src/main.cpp src/desktop.cpp src/config.cpp src/ui.cpp src/settings.cpp src/xui.cpp src/app_res.o
+          -lgdiplus -lcomctl32 -lshell32 -lole32 -lcomdlg32 -luuid -lwinhttp
 
       - name: Compile installer resources
         run: >-
@@ -47,7 +47,7 @@ jobs:
         run: >-
           g++ -std=c++17 -O2 -municode -mwindows -static
           -o XiaoUDesk-Setup.exe
-          installer/setup.cpp installer/setup_res.o
+          installer/setup.cpp src/xui.cpp installer/setup_res.o
           -lgdiplus -lcomctl32 -lshell32 -lole32 -luuid -lshlwapi
 
       - name: Upload artifacts

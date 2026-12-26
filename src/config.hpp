@@ -41,10 +41,20 @@ struct GlobalSettings {
     bool animations = true;       // drag ghost, landing, pulse and snap guide
 };
 
+// Optional OpenAI-compatible classifier, used only for items no rule matched.
+struct AiSettings {
+    bool enabled = false;
+    std::string endpoint = "https://api.openai.com/v1/chat/completions";
+    std::string model = "gpt-4o-mini";
+    std::string api_key;
+    int timeout_ms = 8000;
+};
+
 struct AppConfig {
     std::vector<DeskGroup> groups;
     std::vector<FrameCfg>  frames;
     GlobalSettings settings;
+    AiSettings ai;
     bool initialized = false;
 };
 
@@ -55,5 +65,16 @@ void save_config(const AppConfig& cfg);
 // Default groups + classification keywords.
 AppConfig default_config();
 
-// Classify a file into a group index using display-name keyword matching.
-int classify_group(const std::wstring& displayName, const AppConfig& cfg);
+// Classify a file into a group index. `evidence` is the display name plus
+// shortcut target / URL (see desk::classify_evidence) for much better accuracy.
+int classify_group(const std::wstring& displayName, const std::wstring& evidence,
+                   const AppConfig& cfg);
+inline int classify_group(const std::wstring& displayName, const AppConfig& cfg) {
+    return classify_group(displayName, displayName, cfg);
+}
+
+// Ask the configured model to name the best group for a batch of unknown items.
+// Returns group names in the same order; empty string means "no answer".
+std::vector<std::string> ai_classify(const std::vector<std::wstring>& names,
+                                     const std::vector<std::string>& groupNames,
+                                     const AiSettings& ai);

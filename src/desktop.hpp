@@ -21,6 +21,10 @@ std::vector<std::wstring> enum_desktop_files();
 // Short display label for a path (extension stripped).
 std::wstring display_name(const std::wstring& path);
 
+// Evidence string used by the classifier: display name + .lnk target + .url URL.
+// Lets Steam/Epic/WeChat/Office shortcuts be recognised even when the label is generic.
+std::wstring classify_evidence(const std::wstring& path);
+
 // Cached HICON for a file / shortcut, 48x48 when available. Do not destroy.
 HICON icon_for(const std::wstring& path);
 

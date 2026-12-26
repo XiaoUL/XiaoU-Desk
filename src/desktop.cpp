@@ -33,6 +33,100 @@ std::wstring lower(std::wstring s) {
     return s;
 }
 
+std::wstring ext_of(const std::wstring& p) {
+    size_t d = p.rfind(L'.');
+    return d == std::wstring::npos ? L"" : lower(p.substr(d));
+}
+
+std::string read_bytes(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    DWORD size = GetFileSize(f, nullptr);
+    std::string out;
+    if (size > 0 && size < 64 * 1024) {
+        out.resize(size);
+        DWORD got = 0;
+        if (!ReadFile(f, out.data(), size, &got, nullptr)) out.clear();
+        else out.resize(got);
+    }
+    CloseHandle(f);
+    return out;
+}
+
+// .url files are ANSI/UTF-8 INI-like text; keys are always ASCII.
+std::wstring url_field(const std::wstring& path, const char* key) {
+    std::string raw = read_bytes(path);
+    std::string k(key);
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t end = raw.find('\n', pos);
+        if (end == std::string::npos) end = raw.size();
+        std::string line = raw.substr(pos, end - pos);
+        pos = end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string lk = line.substr(0, eq);
+        for (char& c : lk) c = (char)tolower((unsigned char)c);
+        if (lk != k) continue;
+        std::string val = line.substr(eq + 1);
+        while (!val.empty() && val.front() == ' ') val.erase(val.begin());
+        if (val.size() >= 2 && val.front() == '"' && val.back() == '"')
+            val = val.substr(1, val.size() - 2);
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                   val.c_str(), (int)val.size(), nullptr, 0);
+        if (n > 0) {
+            std::wstring w(n, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, val.c_str(), (int)val.size(), w.data(), n);
+            return w;
+        }
+        n = MultiByteToWideChar(CP_ACP, 0, val.c_str(), (int)val.size(), nullptr, 0);
+        std::wstring w(n > 0 ? n : 0, L'\0');
+        if (n > 0) MultiByteToWideChar(CP_ACP, 0, val.c_str(), (int)val.size(), w.data(), n);
+        return w;
+    }
+    return {};
+}
+
+// Resolve the target of a .lnk via IShellLink. Returns empty on failure.
+std::wstring link_target(const std::wstring& path) {
+    IShellLinkW* sl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&sl)) || !sl) return {};
+    IPersistFile* pf = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf)) && pf) {
+        if (SUCCEEDED(pf->Load(path.c_str(), STGM_READ))) {
+            wchar_t buf[MAX_PATH * 2]{};
+            WIN32_FIND_DATAW fd{};
+            if (SUCCEEDED(sl->GetPath(buf, MAX_PATH * 2, &fd, SLGP_SHORTPATH)) && buf[0])
+                out = buf;
+            wchar_t args[512]{};
+            if (SUCCEEDED(sl->GetArguments(args, 512)) && args[0])
+                out += L" " + std::wstring(args);
+            wchar_t wd[MAX_PATH]{};
+            if (SUCCEEDED(sl->GetWorkingDirectory(wd, MAX_PATH)) && wd[0])
+                out += L" " + std::wstring(wd);
+        }
+        pf->Release();
+    }
+    sl->Release();
+    return out;
+}
+
+HICON default_icon() {
+    static HICON ico = nullptr;
+    if (ico) return ico;
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(L"app.exe", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                       SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES))
+        ico = sfi.hIcon;
+    if (!ico) ico = (HICON)LoadImageW(nullptr, IDI_APPLICATION, IMAGE_ICON, 0, 0,
+                                      LR_SHARED | LR_DEFAULTSIZE);
+    return ico;
+}
+
 } // namespace
 
 std::wstring utf8_to_wide(const std::string& s) {
@@ -99,18 +193,70 @@ std::wstring display_name(const std::wstring& path) {
     return name;
 }
 
+std::wstring classify_evidence(const std::wstring& path) {
+    std::wstring e = display_name(path);
+    std::wstring ext = ext_of(path);
+    if (ext == L".url") {
+        std::wstring u = url_field(path, "URL");
+        std::wstring ic = url_field(path, "IconFile");
+        if (!u.empty()) e += L" " + u;
+        if (!ic.empty()) e += L" " + ic;
+    } else if (ext == L".lnk") {
+        std::wstring t = link_target(path);
+        if (!t.empty()) e += L" " + t;
+    } else {
+        e += L" " + path;
+    }
+    return e;
+}
+
 HICON icon_for(const std::wstring& path) {
     static std::map<std::wstring, HICON> cache;
     auto it = cache.find(path);
-    if (it != cache.end()) return it->second;
+    if (it != cache.end() && it->second) return it->second;
 
     HICON icon = nullptr;
-    SHFILEINFOW sfi{};
-    DWORD_PTR r = SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX);
-    if (r) {
-        HIMAGELIST himl = nullptr;
-        if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, IID_IImageList_, (void**)&himl)) && himl) {
-            icon = ImageList_GetIcon(himl, sfi.iIcon, ILD_TRANSPARENT);
+
+    // .url / Internet Shortcut: use its explicit IconFile when present.
+    // Steam, Epic and Battle.net game shortcuts are all .url files with
+    // URL=steam://rungameid/... plus an IconFile pointing at the game exe.
+    if (ext_of(path) == L".url") {
+        std::wstring iconFile = url_field(path, "IconFile");
+        std::wstring idx = url_field(path, "IconIndex");
+        int index = idx.empty() ? 0 : (int)wcstol(idx.c_str(), nullptr, 10);
+        if (!iconFile.empty()) {
+            HICON big = nullptr, small = nullptr;
+            UINT n = ExtractIconExW(iconFile.c_str(), index, &big, &small, 1);
+            if (n && big) icon = big;
+            if (small) DestroyIcon(small);
+        }
+        if (!icon) {
+            // steam://rungameid/<id> -> fall back to the Steam client icon
+            std::wstring url = lower(url_field(path, "URL"));
+            if (url.find(L"steam://") != std::wstring::npos) {
+                std::wstring steam = url_field(path, "IconFile");
+                if (steam.empty()) {
+                    wchar_t pf[MAX_PATH]{};
+                    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILESX86, nullptr,
+                                                   SHGFP_TYPE_CURRENT, pf)))
+                        steam = std::wstring(pf) + L"\\Steam\\steam.exe";
+                }
+                if (!steam.empty()) {
+                    HICON big = nullptr, small = nullptr;
+                    if (ExtractIconExW(steam.c_str(), 0, &big, &small, 1) && big) icon = big;
+                    if (small) DestroyIcon(small);
+                }
+            }
+        }
+    }
+
+    if (!icon) {
+        SHFILEINFOW sfi{};
+        DWORD_PTR r = SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX);
+        if (r) {
+            HIMAGELIST himl = nullptr;
+            if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, IID_IImageList_, (void**)&himl)) && himl)
+                icon = ImageList_GetIcon(himl, sfi.iIcon, ILD_TRANSPARENT);
         }
     }
     if (!icon) {
@@ -118,7 +264,28 @@ HICON icon_for(const std::wstring& path) {
         if (SHGetFileInfoW(path.c_str(), 0, &s2, sizeof(s2), SHGFI_ICON | SHGFI_LARGEICON))
             icon = s2.hIcon;
     }
-    cache[path] = icon;
+    // .lnk with a custom icon location the shell did not resolve
+    if (!icon && ext_of(path) == L".lnk") {
+        IShellLinkW* sl = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_IShellLinkW, (void**)&sl)) && sl) {
+            IPersistFile* pf = nullptr;
+            if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf)) && pf) {
+                if (SUCCEEDED(pf->Load(path.c_str(), STGM_READ))) {
+                    wchar_t ip[MAX_PATH * 2]{}; int ii = 0;
+                    if (SUCCEEDED(sl->GetIconLocation(ip, MAX_PATH * 2, &ii)) && ip[0]) {
+                        HICON big = nullptr, small = nullptr;
+                        if (ExtractIconExW(ip, ii, &big, &small, 1) && big) icon = big;
+                        if (small) DestroyIcon(small);
+                    }
+                }
+                pf->Release();
+            }
+            sl->Release();
+        }
+    }
+    if (!icon) icon = default_icon();
+    if (icon) cache[path] = icon;
     return icon;
 }
 

@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/license-MIT-green" alt="license" />
     <img src="https://img.shields.io/badge/runtime-none-blue" alt="no runtime" />
   </p>
-  <p><b>XiaoU Studio</b> · v1.0.0</p>
+  <p><b>XiaoU Studio</b> · v1.1.0</p>
 </div>
 
 ---

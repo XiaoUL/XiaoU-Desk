@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include "../src/xui.hpp"
 
 #pragma comment(lib, "shell32.lib")
 
@@ -30,7 +31,7 @@
 #define IDC_LAUNCH     1008
 
 static const wchar_t* APP_NAME  = L"XiaoU Desk";
-static const wchar_t* APP_VER   = L"1.0.0";
+static const wchar_t* APP_VER   = L"1.1.0";
 static const wchar_t* PUBLISHER = L"XiaoU Studio";
 static const wchar_t* UNINST_KEY =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XiaoU Desk";
@@ -132,11 +133,12 @@ static bool extract_resource(int id, const std::wstring& dest) {
     return ok && written == n;
 }
 static bool create_shortcut(const std::wstring& lnk, const std::wstring& target,
-                            const std::wstring& desc) {
+                            const std::wstring& desc, const std::wstring& args = L"") {
     IShellLinkW* sl = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_IShellLinkW, (void**)&sl))) return false;
     sl->SetPath(target.c_str());
+    if (!args.empty()) sl->SetArguments(args.c_str());
     sl->SetWorkingDirectory(parent_of(target).c_str());
     sl->SetDescription(desc.c_str());
     sl->SetIconLocation(target.c_str(), 0);
@@ -147,7 +149,7 @@ static bool create_shortcut(const std::wstring& lnk, const std::wstring& target,
     return ok;
 }
 static bool checked(int id) {
-    return SendMessageW(GetDlgItem(gDlg, id), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    return xui::checked(GetDlgItem(gDlg, id));
 }
 static std::wstring dlg_text(int id) {
     HWND c = GetDlgItem(gDlg, id);
@@ -189,6 +191,8 @@ static bool do_install() {
         if (!d.empty()) {
             ensure_dir(d);
             create_shortcut(join(d, L"XiaoU Desk.lnk"), mainExe, desc);
+            create_shortcut(join(d, L"卸载 XiaoU Desk.lnk"), uninstaller,
+                            L"卸载 XiaoU Desk", L"/uninstall");
         }
     }
 
@@ -235,10 +239,10 @@ static void delete_tree_files(const std::wstring& dir) {
     }
 }
 
+static bool run_uninstall_dialog();
+
 static void do_uninstall_clean(const std::wstring& dir) {
-    if (MessageBoxW(nullptr,
-        L"确定要卸载 XiaoU Desk 吗？\n\n程序文件与快捷方式会被移除，桌面布局配置会保留。",
-        L"XiaoU Desk 卸载", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    if (!run_uninstall_dialog()) return;
 
     // stop a running instance politely (close its windows), do not kill Explorer
     HWND w = FindWindowExW(nullptr, nullptr, L"DesktopButlerNativeMain", nullptr);
@@ -247,7 +251,10 @@ static void do_uninstall_clean(const std::wstring& dir) {
     std::wstring desk = known_path(FOLDERID_Desktop);
     std::wstring prog = known_path(FOLDERID_Programs);
     if (!desk.empty()) DeleteFileW(join(desk, L"XiaoU Desk.lnk").c_str());
-    if (!prog.empty()) DeleteFileW(join(prog, L"XiaoU Desk.lnk").c_str());
+    if (!prog.empty()) {
+        DeleteFileW(join(prog, L"XiaoU Desk.lnk").c_str());
+        DeleteFileW(join(prog, L"卸载 XiaoU Desk.lnk").c_str());
+    }
     reg_del_value(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
     reg_del_key(HKEY_CURRENT_USER, UNINST_KEY);
     delete_tree_files(dir);
@@ -302,7 +309,7 @@ static void paint(HDC hdc) {
     SolidBrush white(Color(255, 255, 255, 255));
     SolidBrush pale(Color(220, 235, 245, 255));
     g.DrawString(L"XiaoU Desk", -1, &f1, PointF(100, 30), &white);
-    g.DrawString(L"\u5c0fU\u684c\u9762  \u00b7  v1.0.0  \u00b7  by XiaoU Studio",
+    g.DrawString(L"\u5c0fU\u684c\u9762  \u00b7  v1.1.0  \u00b7  by XiaoU Studio",
                   -1, &f2, PointF(102, 62), &pale);
 
     Font fs(L"Microsoft YaHei UI", 10.0f, FontStyleRegular, UnitPixel);
@@ -344,33 +351,48 @@ static HWND ctl(const wchar_t* cls, const wchar_t* text, DWORD style,
 }
 
 static void build_controls() {
+    xui::init(gInst);
     HFONT hf = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     auto font = [&](HWND c) { SendMessageW(c, WM_SETFONT, (WPARAM)hf, TRUE); };
 
-    HWND e = ctl(L"EDIT", gDir.c_str(), WS_BORDER | ES_AUTOHSCROLL,
+    // Owner-draw buttons so every button shares the rounded theme.
+    auto obtn = [&](const wchar_t* t, int x, int y, int w, int h, int id) {
+        HWND b = ctl(L"BUTTON", t, BS_OWNERDRAW | WS_TABSTOP, x, y, w, h, id);
+        font(b); return b;
+    };
+
+    HWND e = ctl(L"EDIT", gDir.c_str(), ES_AUTOHSCROLL,
                  28, 166, 400, 26, IDC_DIR_EDIT);
     font(e);
     SendMessageW(e, EM_LIMITTEXT, 512, 0);
-    HWND br = ctl(L"BUTTON", L"\u6d4f\u89c8\u2026", BS_PUSHBUTTON,
-                  438, 166, 74, 26, IDC_BROWSE); font(br);
+    xui::style_edit(e);
+    obtn(L"\u6d4f\u89c8\u2026", 438, 166, 74, 26, IDC_BROWSE);
 
-    HWND c1 = ctl(L"BUTTON", L"\u521b\u5efa\u684c\u9762\u5feb\u6377\u65b9\u5f0f", BS_AUTOCHECKBOX,
-                  28, 250, 230, 24, IDC_DESKTOP); font(c1);
-    HWND c2 = ctl(L"BUTTON", L"\u6dfb\u52a0\u5230\u5f00\u59cb\u83dc\u5355", BS_AUTOCHECKBOX,
-                  270, 250, 240, 24, IDC_STARTMENU); font(c2);
-    HWND c3 = ctl(L"BUTTON", L"\u5f00\u673a\u81ea\u52a8\u542f\u52a8", BS_AUTOCHECKBOX,
-                  28, 280, 230, 24, IDC_AUTOSTART); font(c3);
-    SendMessageW(c1, BM_SETCHECK, BST_CHECKED, 0);
-    SendMessageW(c2, BM_SETCHECK, BST_CHECKED, 0);
+    xui::checkbox(gDlg, IDC_DESKTOP,   L"\u521b\u5efa\u684c\u9762\u5feb\u6377\u65b9\u5f0f", 28, 250, 230, 24);
+    xui::checkbox(gDlg, IDC_STARTMENU, L"\u6dfb\u52a0\u5230\u5f00\u59cb\u83dc\u5355", 270, 250, 240, 24);
+    xui::checkbox(gDlg, IDC_AUTOSTART,  L"\u5f00\u673a\u81ea\u52a8\u542f\u52a8", 28, 280, 230, 24);
+    xui::set_check(GetDlgItem(gDlg, IDC_DESKTOP), true);
+    xui::set_check(GetDlgItem(gDlg, IDC_STARTMENU), true);
 
-    HWND ins = ctl(L"BUTTON", L"\u7acb\u5373\u5b89\u88c5", BS_PUSHBUTTON,
-                   330, 336, 100, 32, IDC_INSTALL); font(ins);
-    HWND can = ctl(L"BUTTON", L"\u53d6\u6d88", BS_PUSHBUTTON,
-                   440, 336, 72, 32, IDC_CANCEL); font(can);
+    obtn(L"\u7acb\u5373\u5b89\u88c5", 330, 336, 100, 32, IDC_INSTALL);
+    obtn(L"\u53d6\u6d88", 440, 336, 72, 32, IDC_CANCEL);
     // hidden until done
-    HWND lch = ctl(L"BUTTON", L"\u7acb\u5373\u542f\u52a8", BS_PUSHBUTTON,
-                   330, 336, 100, 32, IDC_LAUNCH); font(lch);
+    HWND lch = obtn(L"\u7acb\u5373\u542f\u52a8", 330, 336, 100, 32, IDC_LAUNCH);
     ShowWindow(lch, SW_HIDE);
+}
+
+// Text + primary flag for each owner-draw button id.
+static const wchar_t* obtn_text(int id) {
+    switch (id) {
+    case IDC_BROWSE: return L"\u6d4f\u89c8\u2026";
+    case IDC_INSTALL: return L"\u7acb\u5373\u5b89\u88c5";
+    case IDC_CANCEL:  return gStage == 2 ? L"\u5b8c\u6210" : L"\u53d6\u6d88";
+    case IDC_LAUNCH:  return L"\u7acb\u5373\u542f\u52a8";
+    }
+    return L"";
+}
+static bool obtn_primary(int id) {
+    return id == IDC_INSTALL || id == IDC_LAUNCH;
 }
 
 static void show_stage(int st) {
@@ -416,6 +438,18 @@ static LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTextColor(dc, RGB(30, 41, 59));
         static HBRUSH eb = CreateSolidBrush(RGB(255, 255, 255));
         return (LRESULT)eb;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* d = (DRAWITEMSTRUCT*)lp;
+        if (!d || d->CtlType != ODT_BUTTON) return TRUE;
+        RECT wr{}; GetWindowRect(d->hwndItem, &wr);
+        POINT cp{}; GetCursorPos(&cp);
+        bool hover = PtInRect(&wr, cp) != 0;
+        bool down = (d->itemState & ODS_SELECTED) != 0;
+        int id = (int)d->CtlID;
+        xui::paint_button(d->hDC, d->rcItem, obtn_text(id), obtn_primary(id),
+                         hover, down, (d->itemState & ODS_FOCUS) != 0);
+        return TRUE;
     }
     case WM_COMMAND:
         switch (LOWORD(wp)) {
@@ -481,6 +515,122 @@ static int run_setup() {
         if (!IsDialogMessageW(gDlg, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Custom uninstall confirmation window (no system MessageBox).
+static const int UW = 460, UH = 300;
+static HWND gUnDlg = nullptr;
+static bool gUnResult = false;
+
+static void paint_uninstall(HDC hdc) {
+    using namespace Gdiplus;
+    Graphics g(hdc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    SolidBrush bg(Color(255, 246, 248, 252));
+    g.FillRectangle(&bg, 0, 0, UW, UH);
+    LinearGradientBrush ban(Point(0, 0), Point(UW, 100),
+                            Color(255, 47, 123, 246), Color(255, 139, 63, 214));
+    g.FillRectangle(&ban, 0, 0, UW, 100);
+    SolidBrush glow(Color(38, 255, 255, 255));
+    GraphicsPath gp; rounded(gp, -50, -60, 240, 180, 90); g.FillPath(&glow, &gp);
+    HICON hi = (HICON)LoadImageW(gInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+                                 48, 48, LR_DEFAULTCOLOR);
+    if (hi) { Bitmap* b = Bitmap::FromHICON(hi);
+        if (b) { g.DrawImage(b, Rect(28, 26, 48, 48)); delete b; } DestroyIcon(hi); }
+    Font f1(L"Microsoft YaHei UI", 18.0f, FontStyleBold, UnitPixel);
+    Font f2(L"Microsoft YaHei UI", 9.5f, FontStyleRegular, UnitPixel);
+    SolidBrush white(Color(255, 255, 255, 255));
+    SolidBrush pale(Color(220, 235, 245, 255));
+    g.DrawString(L"卸载 XiaoU Desk", -1, &f1, PointF(90, 28), &white);
+    g.DrawString(L"v1.1.0  ·  by XiaoU Studio", -1, &f2, PointF(92, 58), &pale);
+
+    SolidBrush card(Color(255, 255, 255, 255));
+    GraphicsPath cp; rounded(cp, 28, 122, UW - 56, 116, 12);
+    g.FillPath(&card, &cp);
+    Pen edge(Color(255, 227, 233, 243), 1.0f); g.DrawPath(&edge, &cp);
+    Font fh(L"Microsoft YaHei UI", 12.5f, FontStyleBold, UnitPixel);
+    Font fb(L"Microsoft YaHei UI", 10.5f, FontStyleRegular, UnitPixel);
+    SolidBrush txt(Color(255, 30, 41, 59));
+    SolidBrush sub(Color(255, 108, 120, 138));
+    g.DrawString(L"确定要卸载吗？", -1, &fh, PointF(46, 142), &txt);
+    g.DrawString(L"程序文件与快捷方式会被移除，桌面布局配置会保留。",
+                 -1, &fb, PointF(46, 174), &sub);
+    g.DrawString(L"配置目录：%APPDATA%\\DesktopButler-Native\\",
+                 -1, &fb, PointF(46, 198), &sub);
+    Font f3(L"Microsoft YaHei UI", 9.0f, FontStyleRegular, UnitPixel);
+    g.DrawString(L"MIT License  ·  免费开源  ·  感谢使用", -1, &f3, PointF(30, 266), &sub);
+}
+
+static LRESULT CALLBACK UnProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bm = CreateCompatibleBitmap(dc, UW, UH);
+        HGDIOBJ old = SelectObject(mem, bm);
+        paint_uninstall(mem);
+        BitBlt(dc, 0, 0, UW, UH, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old); DeleteObject(bm); DeleteDC(mem);
+        EndPaint(hwnd, &ps); return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* d = (DRAWITEMSTRUCT*)lp;
+        RECT wr{}; GetWindowRect((HWND)d->hwndItem, &wr);
+        POINT cp{}; GetCursorPos(&cp);
+        bool hover = PtInRect(&wr, cp);
+        bool down = (d->itemState & ODS_SELECTED) != 0;
+        bool primary = (int)d->CtlID == 9002;
+        xui::paint_button(d->hDC, d->rcItem, primary ? L"确认卸载" : L"取消",
+                          primary, hover, down, (d->itemState & ODS_FOCUS) != 0);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == 9001) { gUnResult = false; DestroyWindow(hwnd); }
+        if (LOWORD(wp) == 9002) { gUnResult = true; DestroyWindow(hwnd); }
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) { gUnResult = false; DestroyWindow(hwnd); }
+        return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool run_uninstall_dialog() {
+    xui::init(gInst);
+    WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = UnProc;
+    wc.hInstance = gInst; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = (HICON)LoadImageW(gInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+                                  0, 0, LR_DEFAULTCOLOR | LR_DEFAULTSIZE);
+    wc.lpszClassName = L"XiaoUDeskUninstallWnd";
+    RegisterClassExW(&wc);
+    RECT adj{ 0, 0, UW, UH };
+    AdjustWindowRectEx(&adj, WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE, FALSE,
+                       WS_EX_DLGMODALFRAME);
+    int tw = adj.right - adj.left, th = adj.bottom - adj.top;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    gUnDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"XiaoUDeskUninstallWnd",
+        L"XiaoU Desk 卸载程序", WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE,
+        (sw - tw) / 2, (sh - th) / 2, tw, th, nullptr, nullptr, gInst, nullptr);
+    if (!gUnDlg) return false;
+    HFONT hf = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    auto mk = [&](const wchar_t* t, int x, int id) {
+        HWND b = CreateWindowExW(0, L"BUTTON", t,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+            x, 250, 100, 32, gUnDlg, (HMENU)(INT_PTR)id, gInst, nullptr);
+        SendMessageW(b, WM_SETFONT, (WPARAM)hf, TRUE);
+    };
+    mk(L"取消", UW - 236, 9001);
+    mk(L"确认卸载", UW - 128, 9002);
+    ShowWindow(gUnDlg, SW_SHOW); SetForegroundWindow(gUnDlg);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(gUnDlg, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    return gUnResult;
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd, int) {

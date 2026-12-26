@@ -1,6 +1,7 @@
 #include "settings.hpp"
 #include "desktop.hpp"
 #include "ui.hpp"
+#include "xui.hpp"
 #include "resource.h"
 #include <commdlg.h>
 #include <commctrl.h>
@@ -76,7 +77,9 @@ enum {
     IDC_OPEN_CONFIG = 2130, IDC_OPEN_HELP = 2131,
     IDC_SPONSOR_README = 2132, IDC_SPONSOR_COPY = 2133,
     IDC_ABOUT_CONFIG = 2134, IDC_OPEN_SOURCE = 2135,
-    IDC_SNAP = 2136, IDC_ANIM = 2137
+    IDC_SNAP = 2136, IDC_ANIM = 2137,
+    IDC_AI_ENABLED = 2138, IDC_AI_ENDPOINT = 2139, IDC_AI_MODEL = 2140,
+    IDC_AI_KEY = 2141, IDC_AI_TEST = 2142
 };
 
 AppConfig* gCfg = nullptr;
@@ -185,6 +188,9 @@ HWND ctl(const wchar_t* cls, const wchar_t* text_, DWORD style,
         x, y, w, h, gDlg, (HMENU)(INT_PTR)id, gInst, nullptr);
     if (c && gFont) SendMessageW(c, WM_SETFONT, (WPARAM)gFont, TRUE);
     if (c) {
+        if (cls && (wcscmp(cls, L"EDIT") == 0 || wcscmp(cls, L"COMBOBOX") == 0 ||
+                    wcscmp(cls, L"LISTBOX") == 0))
+            xui::style_edit(c);
         gCtlPage.emplace_back(id, gBuildPage);
         ShowWindow(c, (gBuildPage == -1 || gBuildPage == PAGE_APPEARANCE) ? SW_SHOW : SW_HIDE);
     }
@@ -199,14 +205,19 @@ HWND button(const wchar_t* text_, int x, int y, int w, int h, int id, bool prima
     return ctl(L"BUTTON", text_, BS_OWNERDRAW | WS_TABSTOP, x, y, w, h, id);
 }
 HWND checkbox(const wchar_t* text_, int x, int y, int w, int h, int id) {
-    return ctl(L"BUTTON", text_, BS_AUTOCHECKBOX | WS_TABSTOP, x, y, w, h, id);
+    HWND c = xui::checkbox(gDlg, id, text_, x, y, w, h);
+    if (c) {
+        gCtlPage.emplace_back(id, gBuildPage);
+        ShowWindow(c, (gBuildPage == -1 || gBuildPage == PAGE_APPEARANCE) ? SW_SHOW : SW_HIDE);
+    }
+    return c;
 }
 
 int sel(HWND c) { return (int)SendMessageW(c, CB_GETCURSEL, 0, 0); }
 std::wstring text(HWND c) {
     wchar_t b[1024]{}; GetWindowTextW(c, b, 1024); return b;
 }
-bool checked(int id) { return SendMessageW(C(id), BM_GETCHECK, 0, 0) == BST_CHECKED; }
+bool checked(int id) { return xui::checked(C(id)); }
 
 const wchar_t* btn_text(int id) {
     switch (id) {
@@ -223,6 +234,7 @@ const wchar_t* btn_text(int id) {
     case IDC_SPONSOR_COPY: return L"复制分享文案";
     case IDC_ABOUT_CONFIG: return L"打开配置目录";
     case IDC_OPEN_SOURCE: return L"打开源码目录";
+    case IDC_AI_TEST: return L"测试接口";
     }
     return L"";
 }
@@ -230,7 +242,7 @@ bool is_primary(int id) {
     return id == IDC_OK || id == IDC_CLASSIFY || id == IDC_SPONSOR_README;
 }
 bool is_owner_button(int id) {
-    return id >= IDC_COLOR_BTN && id <= IDC_OPEN_SOURCE;
+    return (id >= IDC_COLOR_BTN && id <= IDC_OPEN_SOURCE) || id == IDC_AI_TEST;
 }
 
 void fill_frame_combo() {
@@ -344,6 +356,13 @@ void apply_global() {
     gCfg->settings.auto_start = autoStart;
     gCfg->settings.snap_enabled = checked(IDC_SNAP);
     gCfg->settings.animations = checked(IDC_ANIM);
+    gCfg->ai.enabled = checked(IDC_AI_ENABLED);
+    gCfg->ai.endpoint = desk::wide_to_utf8(text(C(IDC_AI_ENDPOINT)));
+    gCfg->ai.model = desk::wide_to_utf8(text(C(IDC_AI_MODEL)));
+    gCfg->ai.api_key = desk::wide_to_utf8(text(C(IDC_AI_KEY)));
+    if (gCfg->ai.endpoint.empty())
+        gCfg->ai.endpoint = "https://api.openai.com/v1/chat/completions";
+    if (gCfg->ai.model.empty()) gCfg->ai.model = "gpt-4o-mini";
     desk::set_auto_start(autoStart);
     if (gHooks.on_global) gHooks.on_global();
 }
@@ -451,10 +470,11 @@ void draw_page(Graphics& g) {
         hint(g, 137, L"这些选项对整个程序生效；拖框靠近会自动吸附；按住 Alt 拖动可临时不吸附，随时能拖走");
         ln(g, CONTENT_X, 282, CONTENT_R, 282, C_BORDER, 190);
         section(g, 294, L"配置与帮助");
-        hint(g, 386, L"配置保存在 %APPDATA%\\DesktopButler-Native\\config-v3.json");
-        hint(g, 408, L"在 exe 同目录放 portable.txt 即可切换为便携模式（配置写到 data\\）");
-        hint(g, 430, L"收纳框只记录文件路径，不会移动或删除桌面上的原文件");
-        hint(g, 452, L"隐藏原生图标通过 Explorer 自身命令实现，不影响动态壁纸");
+        hint(g, 320, L"配置保存在 %APPDATA%\\DesktopButler-Native\\config-v3.json；同目录放 portable.txt 可切换便携模式");
+        hint(g, 342, L"收纳框只记录文件路径，不移动或删除原文件；隐藏原生图标不影响动态壁纸");
+        ln(g, CONTENT_X, 362, CONTENT_R, 362, C_BORDER, 190);
+        section(g, 372, L"AI 分类接口（可选）");
+        hint(g, 394, L"仅在规则都没命中时调用；兼容 OpenAI Chat Completions，密钥只保存在本机配置文件");
         break;
     case PAGE_SPONSOR:
         txt(g, L"本项目完全免费、开源", CONTENT_X, 120, 600, 30, 15.0f, true, C_TEXT);
@@ -474,7 +494,7 @@ void draw_page(Graphics& g) {
     case PAGE_ABOUT:
         badge(g, L"XU", CONTENT_X, 120, 48, 48, 12, col(C_ACCENT), 15.0f);
         txt(g, L"XiaoU Desk · 小U桌面", CONTENT_X + 62, 122, 400, 26, 16.0f, true, C_TEXT);
-        txt(g, L"版本 1.0.0 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
+        txt(g, L"版本 1.1.0 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
         ln(g, CONTENT_X, 188, CONTENT_R, 188, C_BORDER, 190);
         info_row(g, 204, L"实现", L"C++17 · Win32 API · GDI+");
         info_row(g, 230, L"窗口", L"独立分层窗口 · 逐像素 Alpha · 亚克力玻璃绘制");
@@ -526,7 +546,7 @@ void paint_all(Graphics& g, int w, int h) {
     g.FillPath(&logo, &lp);
     badge(g, L"XU", 24, 26, 36, 36, 10, Color(0, 255, 255, 255), 12.0f);
     txt(g, L"XiaoU Desk", 72, 26, 130, 24, 13.0f, true, 0xFFFFFF, StringAlignmentNear, true);
-    txt(g, L"设置中心  ·  v1.0.0", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
+    txt(g, L"设置中心  ·  v1.1.0", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
     ln(g, 20, 88, 180, 88, 0xFFFFFF, 28);
 
     // nav items
@@ -627,6 +647,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
         gWhiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+        xui::init(gInst);
 
         // ---- page 0: appearance
         gBuildPage = PAGE_APPEARANCE;
@@ -679,6 +700,14 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         checkbox(L"拖拽与落位动画", 556, 238, 280, 26, IDC_ANIM);
         button(L"打开配置目录", CONTENT_X, 324, 150, 32, IDC_OPEN_CONFIG);
         button(L"查看使用说明", 388, 324, 150, 32, IDC_OPEN_HELP);
+        checkbox(L"未命中规则时调用 AI 分类", CONTENT_X, 418, 300, 26, IDC_AI_ENABLED);
+        label(L"接口地址", CONTENT_X, 452, 70);
+        ctl(L"EDIT", L"", WS_BORDER | WS_TABSTOP, 300, 448, 360, 26, IDC_AI_ENDPOINT);
+        label(L"模型", 668, 452, 40);
+        ctl(L"EDIT", L"", WS_BORDER | WS_TABSTOP, 712, 448, 140, 26, IDC_AI_MODEL);
+        label(L"API Key", CONTENT_X, 486, 70);
+        ctl(L"EDIT", L"", WS_BORDER | WS_TABSTOP, 300, 482, 552, 26, IDC_AI_KEY);
+        button(L"测试接口", CONTENT_X, 512, 120, 26, IDC_AI_TEST);
 
         // ---- page 3: sponsor
         gBuildPage = PAGE_SPONSOR;
@@ -703,14 +732,14 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         fill_group_list();
         show_frame_fields();
         show_group_fields();
-        SendMessageW(C(IDC_HIDE_NATIVE), BM_SETCHECK,
-                     gCfg->settings.hide_native_icons ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageW(C(IDC_AUTOSTART), BM_SETCHECK,
-                     gCfg->settings.auto_start ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageW(C(IDC_SNAP), BM_SETCHECK,
-                     gCfg->settings.snap_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageW(C(IDC_ANIM), BM_SETCHECK,
-                     gCfg->settings.animations ? BST_CHECKED : BST_UNCHECKED, 0);
+        xui::set_check(C(IDC_HIDE_NATIVE), gCfg->settings.hide_native_icons);
+        xui::set_check(C(IDC_AUTOSTART), gCfg->settings.auto_start);
+        xui::set_check(C(IDC_SNAP), gCfg->settings.snap_enabled);
+        xui::set_check(C(IDC_ANIM), gCfg->settings.animations);
+        xui::set_check(C(IDC_AI_ENABLED), gCfg->ai.enabled);
+        SetWindowTextW(C(IDC_AI_ENDPOINT), desk::utf8_to_wide(gCfg->ai.endpoint).c_str());
+        SetWindowTextW(C(IDC_AI_MODEL), desk::utf8_to_wide(gCfg->ai.model).c_str());
+        SetWindowTextW(C(IDC_AI_KEY), desk::utf8_to_wide(gCfg->ai.api_key).c_str());
         SendMessageW(hwnd, DM_SETDEFID, IDC_OK, 0);
         return 0;
     }
@@ -851,6 +880,23 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_SPONSOR_README: open_readme(); return 0;
         case IDC_SPONSOR_COPY: copy_share_text(); return 0;
         case IDC_OPEN_SOURCE: open_path(exe_dir()); return 0;
+        case IDC_AI_TEST: {
+            apply_global();
+            AiSettings probe = gCfg->ai;
+            std::vector<std::wstring> names = { L"Visual Studio Code", L"微信", L"原神" };
+            std::vector<std::string> gnames;
+            for (const auto& g : gCfg->groups) gnames.push_back(g.name);
+            auto r = ai_classify(names, gnames, probe);
+            std::wstring msg = L"接口连接成功。\n\n示例结果：";
+            for (size_t i = 0; i < names.size(); ++i) {
+                msg += L"\n  " + names[i] + L" → ";
+                msg += r[i].empty() ? L"（无返回）" : desk::utf8_to_wide(r[i]);
+            }
+            if (r[0].empty() && r[1].empty() && r[2].empty())
+                msg += L"\n\n若一直无返回，请检查接口地址、模型名与密钥。";
+            MessageBoxW(hwnd, msg.c_str(), L"AI 分类接口测试", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
         case IDC_APPLY:
         case IDC_OK: {
             commit_group_fields();
