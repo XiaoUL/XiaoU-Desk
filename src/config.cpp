@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <sstream>
 #include <cctype>
+#include <cwchar>
 #include <cwctype>
 #include <map>
 #include <set>
@@ -512,6 +513,12 @@ AppConfig load_config() {
                 cfg.frames.push_back(std::move(fr));
             }
         }
+        const Json& keep = root.at("keep_on_desktop");
+        if (keep.type == Json::Array)
+            for (const Json& k : keep.arr) {
+                std::string p = k.as_string();
+                if (!p.empty()) cfg.keep_on_desktop.push_back(std::move(p));
+            }
     } catch (...) {
         cfg = AppConfig();
     }
@@ -581,7 +588,12 @@ void save_config(const AppConfig& cfg) {
         }
         ss << "]}";
     }
-    ss << "\n  ]\n}\n";
+    ss << "\n  ],\n  \"keep_on_desktop\": [";
+    for (size_t i = 0; i < cfg.keep_on_desktop.size(); ++i) {
+        if (i) ss << ", ";
+        ss << json_escape(cfg.keep_on_desktop[i]);
+    }
+    ss << "]\n}\n";
     std::ofstream f(config_path(), std::ios::binary | std::ios::trunc);
     if (f) f << ss.str();
 }
@@ -807,15 +819,53 @@ static bool move_path(const std::wstring& src, const std::wstring& dest) {
     return SHFileOperationW(&fo) == 0 && !fo.fAnyOperationsAborted;
 }
 
+static std::wstring keep_key(const std::wstring& path) {
+    return lower_wide(normalize_path(path));
+}
+
+static bool keep_has(const AppConfig& cfg, const std::wstring& path) {
+    std::wstring key = keep_key(path);
+    if (key.empty()) return false;
+    for (const auto& p : cfg.keep_on_desktop)
+        if (keep_key(desk::utf8_to_wide(p)) == key) return true;
+    return false;
+}
+
+static void keep_add(AppConfig& cfg, const std::wstring& path) {
+    std::wstring p = normalize_path(path);
+    if (p.empty() || keep_has(cfg, p)) return;
+    cfg.keep_on_desktop.push_back(desk::wide_to_utf8(p));
+}
+
+static void keep_remove(AppConfig& cfg, const std::wstring& path) {
+    std::wstring key = keep_key(path);
+    if (key.empty()) return;
+    cfg.keep_on_desktop.erase(
+        std::remove_if(cfg.keep_on_desktop.begin(), cfg.keep_on_desktop.end(),
+            [&](const std::string& p) {
+                return keep_key(desk::utf8_to_wide(p)) == key;
+            }),
+        cfg.keep_on_desktop.end());
+}
+
 void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
                                    const std::wstring& userDesktop,
                                    const std::wstring& publicDesktop,
-                                   const std::wstring& libraryRoot) {
+                                   const std::wstring& libraryRoot,
+                                   bool honor_keep) {
     result = DesktopMoveResult{};
     const std::wstring userRoot = normalize_root(userDesktop.empty() ? special_folder(CSIDL_DESKTOP) : userDesktop);
     const std::wstring publicRoot = normalize_root(publicDesktop.empty() ? special_folder(CSIDL_COMMON_DESKTOPDIRECTORY) : publicDesktop);
     const std::wstring lib = normalize_root(libraryRoot.empty() ? library_dir() : libraryRoot);
     if (userRoot.empty() && publicRoot.empty()) return;
+
+    bool changed = false;
+    if (!honor_keep && !cfg.keep_on_desktop.empty()) {
+        // The user explicitly asked to collect the desktop: ignored files are
+        // eligible again.
+        cfg.keep_on_desktop.clear();
+        changed = true;
+    }
 
     // Phase 1: move desktop paths that already exist in the frames.
     std::map<std::wstring, std::vector<DeskItem*>> byPath;
@@ -827,7 +877,6 @@ void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
         }
     }
 
-    bool changed = false;
     for (auto& kv : byPath) {
         DeskItem* first = kv.second.empty() ? nullptr : kv.second.front();
         if (!first) continue;
@@ -849,6 +898,7 @@ void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
             if (it->origin.empty()) it->origin = desk::wide_to_utf8(src);
             it->path = desk::wide_to_utf8(dest);
         }
+        keep_remove(cfg, src);
         ++result.moved;
         changed = true;
     }
@@ -882,6 +932,7 @@ void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
         std::wstring src = normalize_path(entry);
         std::wstring key = lower_wide(src);
         if (known.count(key)) continue;
+        if (honor_keep && keep_has(cfg, src)) continue;
         int kind = desktop_source_kind(src, userRoot, publicRoot);
         if (!kind) continue;
         DWORD attr = GetFileAttributesW(src.c_str());
@@ -902,6 +953,7 @@ void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
             result.failedPaths.push_back(src);
         }
         known.insert(key);
+        if (moved) keep_remove(cfg, src);
         int g = classify_path(desk::utf8_to_wide(di.path), cfg);
         if (g < 0 || g >= (int)cfg.groups.size()) g = fallback_group_index(cfg);
         if (g < 0 || g >= (int)cfg.groups.size()) g = 0;
@@ -923,10 +975,10 @@ void restore_library_items(AppConfig& cfg, DesktopRestoreResult& result,
                            const std::wstring& userDesktop,
                            const std::wstring& publicDesktop,
                            const std::wstring& libraryRoot) {
-    (void)publicDesktop;
     (void)libraryRoot;
     result = DesktopRestoreResult{};
     const std::wstring userRoot = normalize_root(userDesktop.empty() ? special_folder(CSIDL_DESKTOP) : userDesktop);
+    const std::wstring publicRoot = normalize_root(publicDesktop.empty() ? special_folder(CSIDL_COMMON_DESKTOPDIRECTORY) : publicDesktop);
     bool changed = false;
 
     for (auto& g : cfg.groups) {
@@ -962,16 +1014,184 @@ void restore_library_items(AppConfig& cfg, DesktopRestoreResult& result,
                 continue;
             }
             g.items.erase(g.items.begin() + i);
+            keep_add(cfg, target);
             ++result.restored;
             changed = true;
         }
     }
 
     if (changed) {
-        cfg.settings.auto_ingest_desktop = false;
+        // Keep the desktop visible: restored files are explicitly meant to be
+        // on the desktop, and the app's own hide-icon option must not make them
+        // look as if they disappeared.
         save_config(cfg);
         if (!userRoot.empty()) SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, userRoot.c_str(), nullptr);
+        if (!publicRoot.empty()) SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, publicRoot.c_str(), nullptr);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Single-item move-in / move-out / rename operations used by the frame UI.
+bool is_desktop_top_level_path(const std::wstring& path) {
+    std::wstring p = normalize_path(path);
+    if (p.empty()) return false;
+    return desktop_source_kind(p, special_folder(CSIDL_DESKTOP),
+                               special_folder(CSIDL_COMMON_DESKTOPDIRECTORY)) != 0;
+}
+
+bool move_desktop_path_to_library(AppConfig& cfg, const std::wstring& source,
+                                  std::wstring& outPath, std::wstring& outOrigin) {
+    outPath.clear();
+    outOrigin.clear();
+    std::wstring src = normalize_path(source);
+    if (src.empty()) return false;
+    const std::wstring userRoot = special_folder(CSIDL_DESKTOP);
+    const std::wstring publicRoot = special_folder(CSIDL_COMMON_DESKTOPDIRECTORY);
+    int kind = desktop_source_kind(src, userRoot, publicRoot);
+    if (!kind) return false;
+    DWORD attr = GetFileAttributesW(src.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return false;
+    bool isDir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    std::wstring lib = normalize_root(library_dir());
+    std::wstring destDir = lib + (kind == 2 ? L"\\Public" : L"\\User");
+    SHCreateDirectoryExW(nullptr, destDir.c_str(), nullptr);
+    std::wstring dest = unique_destination(destDir + L"\\" + path_name(src), isDir);
+    if (dest.empty() || !move_path(src, dest)) return false;
+    outPath = dest;
+    outOrigin = src;
+    keep_remove(cfg, src);
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, path_parent(src).c_str(), nullptr);
+    return true;
+}
+
+bool move_item_to_desktop(AppConfig& cfg, DeskItem& item,
+                          std::wstring& outPath, std::wstring& error) {
+    outPath.clear();
+    error.clear();
+    if (item.origin.empty()) {
+        error = L"这个项目没有可还原的原桌面位置";
+        return false;
+    }
+    std::wstring src = normalize_path(desk::utf8_to_wide(item.path));
+    if (src.empty() || GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        error = L"文件不存在，可能已经被移动或删除";
+        return false;
+    }
+    DWORD attr = GetFileAttributesW(src.c_str());
+    bool isDir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    std::wstring target = normalize_path(desk::utf8_to_wide(item.origin));
+    std::wstring parent = path_parent(target);
+    if (target.empty() || parent.empty() ||
+        GetFileAttributesW(parent.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::wstring userRoot = special_folder(CSIDL_DESKTOP);
+        if (userRoot.empty()) {
+            error = L"找不到桌面文件夹";
+            return false;
+        }
+        target = userRoot + L"\\" + path_name(target.empty() ? src : target);
+    }
+    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        // The old name may have been reused. Never overwrite it.
+        target = unique_destination(target, isDir);
+        if (target.empty()) {
+            error = L"无法生成不冲突的文件名";
+            return false;
+        }
+    }
+    if (!move_path(src, target)) {
+        error = L"移回桌面失败（错误 " + std::to_wstring(GetLastError()) + L"）";
+        return false;
+    }
+    item.path = desk::wide_to_utf8(target);
+    item.origin.clear();
+    keep_add(cfg, target);
+    keep_remove(cfg, src);
+    outPath = target;
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, path_parent(target).c_str(), nullptr);
+    return true;
+}
+
+static bool valid_file_name(const std::wstring& name, std::wstring& error) {
+    if (name.empty()) { error = L"名称不能为空"; return false; }
+    if (name == L"." || name == L"..") { error = L"名称无效"; return false; }
+    if (name.front() == L' ' || name.back() == L' ' || name.back() == L'.') {
+        error = L"名称不能以空格开头，也不能以空格或点结尾";
+        return false;
+    }
+    for (wchar_t c : name) {
+        if (c < 32 || wcschr(L"<>:\"/\\|?*", c)) {
+            error = L"名称包含 Windows 不允许的字符";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rename_item(AppConfig& cfg, DeskItem& item, const std::wstring& newLabel,
+                 std::wstring& error) {
+    error.clear();
+    std::wstring oldPath = normalize_path(desk::utf8_to_wide(item.path));
+    if (oldPath.empty() || GetFileAttributesW(oldPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        error = L"文件不存在，无法重命名";
+        return false;
+    }
+    DWORD attr = GetFileAttributesW(oldPath.c_str());
+    bool isDir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    std::wstring label = newLabel;
+    if (!isDir) {
+        std::wstring ext = path_extension(oldPath);
+        if (!ext.empty()) {
+            bool hideExt = ext == L"lnk" || ext == L"url" || ext == L"exe" ||
+                           ext == L"bat" || ext == L"cmd";
+            if (hideExt) {
+                std::wstring suffix = L"." + ext;
+                std::wstring lowLabel = lower_wide(label);
+                bool hasExt = lowLabel.size() >= suffix.size() &&
+                    lowLabel.compare(lowLabel.size() - suffix.size(), suffix.size(), suffix) == 0;
+                if (!hasExt) label += suffix;
+            }
+        }
+    }
+    if (!valid_file_name(label, error)) return false;
+    std::wstring parent = path_parent(oldPath);
+    std::wstring target = parent + L"\\" + label;
+    if (lower_wide(target) == lower_wide(oldPath)) {
+        if (target == oldPath) return true;
+        // Case-only rename needs a temporary name on Windows.
+        std::wstring tmp = unique_destination(parent + L"\\" + label + L".__xiaou_tmp", isDir);
+        if (tmp.empty() || !move_path(oldPath, tmp)) {
+            error = L"重命名失败（错误 " + std::to_wstring(GetLastError()) + L"）";
+            return false;
+        }
+        if (!move_path(tmp, target)) {
+            DWORD e = GetLastError();
+            move_path(tmp, oldPath);
+            error = L"重命名失败（错误 " + std::to_wstring(e) + L"）";
+            return false;
+        }
+    } else {
+        if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            error = L"同名文件已存在";
+            return false;
+        }
+        if (!move_path(oldPath, target)) {
+            error = L"重命名失败（错误 " + std::to_wstring(GetLastError()) + L"）";
+            return false;
+        }
+    }
+
+    bool wasKept = keep_has(cfg, oldPath);
+    keep_remove(cfg, oldPath);
+    if (wasKept) keep_add(cfg, target);
+    item.path = desk::wide_to_utf8(target);
+    if (!item.origin.empty()) {
+        std::wstring op = normalize_path(desk::utf8_to_wide(item.origin));
+        std::wstring opParent = path_parent(op);
+        if (!opParent.empty())
+            item.origin = desk::wide_to_utf8(opParent + L"\\" + path_name(target));
+    }
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, parent.c_str(), nullptr);
+    return true;
 }
 
 // ---------------------------------------------------------------------------

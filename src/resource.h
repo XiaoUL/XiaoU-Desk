@@ -1,5 +1,5 @@
 #pragma once
 // Shared resource ids for the app and the installer.
 #define IDI_APPICON   101
-#define APP_VERSION   "1.2.7"
-#define APP_VERSION_C 1,2,7,0
+#define APP_VERSION   "1.2.8"
+#define APP_VERSION_C 1,2,8,0

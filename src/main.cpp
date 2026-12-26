@@ -26,6 +26,7 @@
 static const wchar_t* CLASS_MAIN  = L"DesktopButlerNativeMain";
 static const wchar_t* CLASS_FRAME = L"DesktopButlerNativeFrame";
 static const wchar_t* CLASS_ADD   = L"DesktopButlerNativeAdd";
+static const wchar_t* CLASS_RENAME = L"DesktopButlerNativeRename";
 static const wchar_t* CLASS_GHOST = L"DesktopButlerNativeGhost";
 static const wchar_t* CLASS_GUIDE = L"DesktopButlerNativeGuide";
 #define IDT_ANIM 77
@@ -56,6 +57,7 @@ static const wchar_t* CLASS_GUIDE = L"DesktopButlerNativeGuide";
 #define IDM_INGEST_DESKTOP 1015
 #define IDM_OPEN_LIBRARY   1016
 #define IDM_RESTORE_DESKTOP 1017
+#define IDM_RENAME_ITEM    1018
 #define IDM_TAB_MOVE_BASE  2200   // move a tab into another frame
 #define IDM_MOVE_BASE       1600   // move selected item to group i (menu)
 #define IDM_THEME_BASE     1800
@@ -146,12 +148,27 @@ static AppConfig gCfg;
 static std::vector<Frame> gFrames;
 static std::vector<std::wstring> gAddCandidates;
 static HWND gAddList = nullptr;
+static HWND gRenameEdit = nullptr;
+static std::wstring gRenameLabel;
+static std::wstring gRenameText;
+static bool gRenameAccepted = false;
 static int gMenuFrame = 0;
 static int gMenuItem = -1;
 static int gMenuGroup = -1;
 static int gMenuTab = -1;
 static TabDragState gTabDrag;
 static bool gPureMode = false;
+
+// The old "hide desktop icons" switch is now an auto-hide for an otherwise
+// empty desktop. Files the user deliberately moved out must stay visible, so
+// show native icons whenever any desktop file exists.
+static void refresh_native_icon_visibility() {
+    bool show;
+    if (gPureMode) show = false;
+    else if (!gCfg.settings.hide_native_icons) show = true;
+    else show = !desk::enum_desktop_files().empty();
+    desk::set_native_icons_visible(show);
+}
 static ULONG_PTR gGdiplusToken = 0;
 static HHOOK gMouseHook = nullptr;
 static DWORD gLastClickTime = 0;
@@ -930,22 +947,44 @@ static void add_paths(int fi, const std::vector<std::wstring>& paths) {
     if (gi < 0) return;
     DeskGroup& g = gCfg.groups[gi];
     bool changed = false;
+    std::vector<std::wstring> failed;
     for (const auto& p : paths) {
         std::string u = desk::wide_to_utf8(p);
         bool exists = false;
         for (const auto& g2 : gCfg.groups)
             for (const auto& it : g2.items) if (it.path == u) { exists = true; break; }
         if (exists) continue;
-        DeskItem di; di.path = u;
-        g.items.push_back(di);
+
+        DeskItem di;
+        if (is_desktop_top_level_path(p)) {
+            std::wstring newPath, origin;
+            if (!move_desktop_path_to_library(gCfg, p, newPath, origin)) {
+                failed.push_back(p);
+                continue;
+            }
+            di.path = desk::wide_to_utf8(newPath);
+            di.origin = desk::wide_to_utf8(origin);
+        } else {
+            di.path = u;
+        }
+        g.items.push_back(std::move(di));
         changed = true;
     }
-    if (!changed) return;
-    auto_layout(g, fr);
-    save_config(gCfg);
-    Frame* f = frame_by_index(fi);
-    if (f) position_frame(*f);
-    animate_landing(fi, gi);
+    if (changed) {
+        auto_layout(g, fr);
+        save_config(gCfg);
+        Frame* f = frame_by_index(fi);
+        if (f) position_frame(*f);
+        refresh_native_icon_visibility();
+        animate_landing(fi, gi);
+    }
+    if (!failed.empty()) {
+        std::wstring msg = L"有 " + std::to_wstring(failed.size()) +
+            L" 个项目没有移入，原位置保持不变：\n";
+        for (const auto& p : failed)
+            msg += L"  • " + desk::display_name(p) + L"\n";
+        MessageBoxW(gMain, msg.c_str(), L"移入失败", MB_OK | MB_ICONWARNING);
+    }
 }
 
 static void first_run_setup() {
@@ -1214,8 +1253,20 @@ static void show_item_menu(HWND hwnd, int fi, int itemIndex, POINT pt) {
     }
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)moveMenu,
                 paths.size() > 1 ? L"分配所选到分组" : L"分配到分组");
-    AppendMenuW(menu, MF_STRING, IDM_REMOVE_ITEM,
-                paths.size() > 1 ? L"从框里移除所选（文件保留在收纳库）" : L"从框里移除（文件保留在收纳库）");
+    if (paths.size() == 1)
+        AppendMenuW(menu, MF_STRING, IDM_RENAME_ITEM, L"重命名\tF2");
+    bool hasOrigin = false;
+    for (int idx : chosen) {
+        if (idx >= 0 && idx < (int)gCfg.groups[gi].items.size() &&
+            !gCfg.groups[gi].items[idx].origin.empty()) {
+            hasOrigin = true;
+            break;
+        }
+    }
+    const wchar_t* outLabel = hasOrigin
+        ? (paths.size() > 1 ? L"移出所选到桌面" : L"移出到桌面")
+        : (paths.size() > 1 ? L"从框里移除所选" : L"从框里移除");
+    AppendMenuW(menu, MF_STRING, IDM_REMOVE_ITEM, outLabel);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置…");
 
@@ -1240,7 +1291,7 @@ static void show_group_menu(HWND hwnd, int fi, POINT pt) {
     gShell.release();
     bool shell = desk::build_desktop_menu(menu, IDM_SHELL_BASE, gShell);
     if (shell) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_ADD, L"＋ 添加图标…");
+    AppendMenuW(menu, MF_STRING, IDM_ADD, L"＋ 移入图标（从桌面）…");
     AppendMenuW(menu, MF_STRING, IDM_ARRANGE, L"自动排列图标(D)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -1267,7 +1318,7 @@ static void show_group_menu(HWND hwnd, int fi, POINT pt) {
         L"把当前分类拆成独立框（或拖标签出框）");
     if (gCfg.frames.size() > 1) AppendMenuW(menu, MF_STRING, IDM_DELETE_GROUP, L"删除当前框");
     AppendMenuW(menu, MF_STRING, IDM_NATIVE_ICONS,
-                gCfg.settings.hide_native_icons ? L"显示桌面图标" : L"只显示软件（隐藏桌面图标）");
+                gCfg.settings.hide_native_icons ? L"始终显示桌面图标" : L"桌面无文件时隐藏系统图标");
     AppendMenuW(menu, MF_STRING, IDM_PURE_MODE,
                 gPureMode ? L"退出纯净壁纸模式" : L"纯净壁纸模式\tCtrl+Shift+D");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1319,6 +1370,7 @@ static void show_tab_menu(HWND hwnd, int fi, int tab, POINT pt) {
                  ? desk::utf8_to_wide(gCfg.groups[gi].name).c_str() : L"?");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, head);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_RENAME_GROUP, L"重命名分类…");
     AppendMenuW(menu, MF_STRING, IDM_DETACH_TAB, L"拆成独立框（也可直接拖标签出框）");
     HMENU mv = CreateMenu();
     int n = 0;
@@ -1345,6 +1397,9 @@ static void handle_menu_command(int id);
 static void ingest_desktop_now();
 static void restore_desktop_now();
 static void open_library_dir();
+static void rename_selected_item();
+static void rename_group_by_index(int gi);
+static void rename_item_in_frame(int fi, int idx);
 
 static bool is_path_in(const std::vector<DeskItem>& items, const std::string& path) {
     for (const auto& it : items) if (it.path == path) return true;
@@ -1432,6 +1487,61 @@ static void move_items_to_group(int srcGroup, const std::vector<int>& indices, i
         else redraw(f);
     }
     animate_landing(dstFrame, dstGroup);
+}
+
+// Move selected items out of a group. Items that were physically moved into
+// the library go back to their original desktop path; untracked references are
+// simply removed from the frame. Failed moves stay in the frame.
+static int move_group_items_to_desktop(int gi, std::vector<int> chosen) {
+    if (gi < 0 || gi >= (int)gCfg.groups.size()) return 0;
+    auto& items = gCfg.groups[gi].items;
+    std::sort(chosen.begin(), chosen.end());
+    chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
+    chosen.erase(std::remove_if(chosen.begin(), chosen.end(), [&](int i) {
+        return i < 0 || i >= (int)items.size();
+    }), chosen.end());
+    if (chosen.empty()) return 0;
+
+    std::vector<int> remove;
+    int movedOut = 0;
+    std::vector<std::wstring> failures;
+    for (int idx : chosen) {
+        DeskItem& it = items[idx];
+        if (it.origin.empty()) {
+            remove.push_back(idx);
+            continue;
+        }
+        std::wstring target, err;
+        if (move_item_to_desktop(gCfg, it, target, err)) {
+            remove.push_back(idx);
+            ++movedOut;
+        } else {
+            failures.push_back(desk::display_name(desk::utf8_to_wide(it.path)) +
+                               L"：" + err);
+        }
+    }
+    for (int i = (int)remove.size() - 1; i >= 0; --i)
+        items.erase(items.begin() + remove[i]);
+    if (!remove.empty()) {
+        for (auto& fr : gCfg.frames)
+            for (int tab : fr.tabs)
+                if (tab == gi) fit_rows(fr);
+        save_config(gCfg);
+        for (auto& f : gFrames) {
+            for (int tab : gCfg.frames[f.frameIndex].tabs)
+                if (tab == gi) clear_selection(f);
+            position_frame(f);
+        }
+        refresh_native_icon_visibility();
+    }
+    if (!failures.empty()) {
+        std::wstring msg = L"有 " + std::to_wstring(failures.size()) +
+            L" 个项目没有移出：\n";
+        for (size_t i = 0; i < failures.size() && i < 8; ++i)
+            msg += L"  • " + failures[i] + L"\n";
+        MessageBoxW(gMain, msg.c_str(), L"移出失败", MB_OK | MB_ICONWARNING);
+    }
+    return movedOut;
 }
 
 static void finish_drop_paths(int dstFrame, int tabIndex, POINT local,
@@ -1618,19 +1728,21 @@ static void handle_menu_command(int id) {
     }
     case IDM_REMOVE_ITEM: {
         int gi = active_group_for_frame(gMenuFrame);
-        std::vector<int> chosen = current_menu_selection();
-        if (gi >= 0 && !chosen.empty()) {
-            std::sort(chosen.begin(), chosen.end());
-            chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
-            for (int i = (int)chosen.size() - 1; i >= 0; --i) {
-                int idx = chosen[i];
-                if (idx >= 0 && idx < (int)gCfg.groups[gi].items.size())
-                    gCfg.groups[gi].items.erase(gCfg.groups[gi].items.begin() + idx);
-            }
-            save_config(gCfg);
-            Frame* f = frame_by_index(gMenuFrame);
-            if (f) { clear_selection(*f); position_frame(*f); }
+        if (gi >= 0) {
+            std::vector<int> chosen = current_menu_selection();
+            move_group_items_to_desktop(gi, chosen);
         }
+        break;
+    }
+    case IDM_RENAME_ITEM:
+        rename_selected_item();
+        break;
+    case IDM_RENAME_GROUP: {
+        int gi = -1;
+        if (gMenuFrame >= 0 && gMenuFrame < (int)gCfg.frames.size() &&
+            gMenuTab >= 0 && gMenuTab < (int)gCfg.frames[gMenuFrame].tabs.size())
+            gi = gCfg.frames[gMenuFrame].tabs[gMenuTab];
+        rename_group_by_index(gi);
         break;
     }
     case IDM_NEW_FRAME:
@@ -1658,7 +1770,7 @@ static void handle_menu_command(int id) {
         break;
     case IDM_NATIVE_ICONS:
         gCfg.settings.hide_native_icons = !gCfg.settings.hide_native_icons;
-        desk::set_native_icons_visible(!gCfg.settings.hide_native_icons);
+        refresh_native_icon_visibility();
         save_config(gCfg);
         break;
     case IDM_PURE_MODE:
@@ -1683,7 +1795,7 @@ static void show_tray_menu() {
     AppendMenuW(deskMenu, MF_STRING, IDM_INGEST_DESKTOP, L"收纳桌面项目到软件");
     AppendMenuW(deskMenu, MF_STRING, IDM_OPEN_LIBRARY, L"打开收纳库");
     AppendMenuW(deskMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(deskMenu, MF_STRING, IDM_RESTORE_DESKTOP, L"还原到桌面…");
+    AppendMenuW(deskMenu, MF_STRING, IDM_RESTORE_DESKTOP, L"全部移出到桌面…");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)deskMenu, L"桌面项目");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"— 收纳框 —");
     for (size_t i = 0; i < gCfg.frames.size(); ++i) {
@@ -1696,7 +1808,7 @@ static void show_tray_menu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_NEW_FRAME, L"新建收纳框");
     AppendMenuW(menu, MF_STRING, IDM_NATIVE_ICONS,
-                gCfg.settings.hide_native_icons ? L"显示桌面图标" : L"只显示软件（隐藏桌面图标）");
+                gCfg.settings.hide_native_icons ? L"始终显示桌面图标" : L"桌面无文件时隐藏系统图标");
     AppendMenuW(menu, MF_STRING, IDM_PURE_MODE,
                 gPureMode ? L"退出纯净壁纸模式" : L"纯净壁纸模式\tCtrl+Shift+D");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -2163,16 +2275,9 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return p;
                 };
                 if (targets.empty()) {
-                    // Dropped on bare desktop -> remove the whole selection.
-                    std::vector<std::string> utf8s;
-                    for (const auto& p : paths) utf8s.push_back(desk::wide_to_utf8(p));
-                    gCfg.groups[gi].items.erase(std::remove_if(gCfg.groups[gi].items.begin(),
-                        gCfg.groups[gi].items.end(), [&](const DeskItem& it) {
-                            return std::find(utf8s.begin(), utf8s.end(), it.path) != utf8s.end();
-                        }), gCfg.groups[gi].items.end());
-                    clear_selection(*f);
-                    save_config(gCfg);
-                    for (auto& ff : gFrames) position_frame(ff);
+                    // Dropped on bare desktop -> physically move the selection
+                    // back to its original desktop path, not just hide it.
+                    move_group_items_to_desktop(gi, drag);
                 } else if (targets.size() == 1) {
                     int tfi = targets[0];
                     gDrop = PendingDrop{};
@@ -2260,6 +2365,11 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             redraw(*f);
             return 0;
         }
+        if (wp == VK_F2) {
+            normalize_selection(*f);
+            if (f->selected.size() == 1) rename_item_in_frame(fi, f->selected[0]);
+            return 0;
+        }
         return 0;
     }
     case WM_CAPTURECHANGED:
@@ -2332,6 +2442,131 @@ static LRESULT CALLBACK AddProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static LRESULT CALLBACK RenameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        RECT rc; GetClientRect(hwnd, &rc);
+        HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        HWND label = CreateWindowExW(0, L"STATIC", gRenameLabel.c_str(),
+            WS_CHILD | WS_VISIBLE, 14, 14, rc.right - 28, 22, hwnd, nullptr, gInst, nullptr);
+        gRenameEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", gRenameText.c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            14, 40, rc.right - 28, 26, hwnd, (HMENU)2001, gInst, nullptr);
+        HWND ok = CreateWindowExW(0, L"BUTTON", L"确定",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            rc.right - 178, rc.bottom - 42, 76, 28, hwnd, (HMENU)IDOK, gInst, nullptr);
+        HWND cancel = CreateWindowExW(0, L"BUTTON", L"取消",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            rc.right - 94, rc.bottom - 42, 76, 28, hwnd, (HMENU)IDCANCEL, gInst, nullptr);
+        for (HWND h : { label, gRenameEdit, ok, cancel }) SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+        SendMessageW(gRenameEdit, EM_LIMITTEXT, 260, 0);
+        SendMessageW(gRenameEdit, EM_SETSEL, 0, -1);
+        SetFocus(gRenameEdit);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            int n = GetWindowTextLengthW(gRenameEdit);
+            std::wstring value((size_t)n, L'\0');
+            if (n > 0) GetWindowTextW(gRenameEdit, value.data(), n + 1);
+            gRenameText = value;
+            gRenameAccepted = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) { DestroyWindow(hwnd); return 0; }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool prompt_text(const wchar_t* title, const std::wstring& label,
+                        const std::wstring& initial, std::wstring& result) {
+    gRenameLabel = label;
+    gRenameText = initial;
+    gRenameAccepted = false;
+    gRenameEdit = nullptr;
+    int sw = (int)GetSystemMetrics(SM_CXSCREEN);
+    int sh = (int)GetSystemMetrics(SM_CYSCREEN);
+    int w = 440, h = 180;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, CLASS_RENAME,
+        title, WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        (sw - w) / 2, (sh - h) / 2, w, h, gMain, nullptr, gInst, nullptr);
+    if (!dlg) return false;
+    SetForegroundWindow(dlg);
+    MSG msg;
+    while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            DestroyWindow(dlg);
+            break;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            HWND focus = GetFocus();
+            if (focus == gRenameEdit || focus == GetDlgItem(dlg, IDOK)) {
+                SendMessageW(dlg, WM_COMMAND, IDOK, 0);
+                continue;
+            }
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    result = gRenameText;
+    return gRenameAccepted;
+}
+
+static void rename_item_in_frame(int fi, int idx) {
+    if (fi < 0 || fi >= (int)gCfg.frames.size()) return;
+    int gi = active_tab_group(gCfg.frames[fi]);
+    if (gi < 0 || gi >= (int)gCfg.groups.size()) return;
+    auto& items = gCfg.groups[gi].items;
+    if (idx < 0 || idx >= (int)items.size()) return;
+    DeskItem& item = items[idx];
+    std::wstring current = desk::display_name(desk::utf8_to_wide(item.path));
+    std::wstring value;
+    if (!prompt_text(L"重命名", L"新名称（F2）：", current, value)) return;
+    std::wstring err;
+    if (!rename_item(gCfg, item, value, err)) {
+        MessageBoxW(gMain, err.c_str(), L"重命名失败", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    save_config(gCfg);
+    Frame* f = frame_by_index(fi);
+    if (f) position_frame(*f);
+}
+
+static void rename_selected_item() {
+    int gi = active_group_for_frame(gMenuFrame);
+    if (gi < 0) return;
+    std::vector<int> chosen = current_menu_selection();
+    if (chosen.size() != 1) return;
+    rename_item_in_frame(gMenuFrame, chosen[0]);
+}
+
+static void rename_group_by_index(int gi) {
+    if (gi < 0 || gi >= (int)gCfg.groups.size()) return;
+    std::wstring value;
+    if (!prompt_text(L"重命名分类", L"分类名称：",
+                     desk::utf8_to_wide(gCfg.groups[gi].name), value)) return;
+    if (value.empty()) {
+        MessageBoxW(gMain, L"分类名称不能为空。", L"重命名分类", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    std::string newName = desk::wide_to_utf8(value);
+    for (size_t i = 0; i < gCfg.groups.size(); ++i)
+        if ((int)i != gi && gCfg.groups[i].name == newName) {
+            MessageBoxW(gMain, L"已经有同名分类了。", L"重命名分类", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    gCfg.groups[gi].name = desk::wide_to_utf8(value);
+    save_config(gCfg);
+    redraw_all();
+}
+
 static void open_add_dialog(int fi) {
     gAddCandidates.clear();
     for (const auto& p : desk::enum_desktop_files()) {
@@ -2344,7 +2579,7 @@ static void open_add_dialog(int fi) {
     int sw = (int)GetSystemMetrics(SM_CXSCREEN), sh = (int)GetSystemMetrics(SM_CYSCREEN);
     int w = 380, h = 420;
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, CLASS_ADD,
-        L"添加图标到收纳框（也可直接把文件拖进框）", WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE,
+        L"移入图标到收纳框（也可直接把桌面文件拖进框）", WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE,
         (sw - w) / 2, (sh - h) / 2, w, h, gMain, nullptr, gInst, nullptr);
     if (!dlg) return;
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)fi);
@@ -2398,11 +2633,8 @@ static void rebuild_frames() {
 static void toggle_pure_mode() {
     gPureMode = !gPureMode;
     for (auto& f : gFrames) ShowWindow(f.hwnd, gPureMode ? SW_HIDE : SW_SHOWNA);
-    if (gPureMode) {
-        if (!gCfg.settings.hide_native_icons) desk::set_native_icons_visible(false);
-    } else if (!gCfg.settings.hide_native_icons) {
-        desk::set_native_icons_visible(true);
-    }
+    if (gPureMode) desk::set_native_icons_visible(false);
+    else refresh_native_icon_visibility();
 }
 
 static void classify_all() {
@@ -2469,7 +2701,8 @@ static void append_failed_paths(std::wstring& msg, const std::vector<std::wstrin
 
 static void ingest_desktop_now() {
     DesktopMoveResult res;
-    move_desktop_items_to_library(gCfg, res);
+    // Explicit "collect" clears the keep-on-desktop exceptions.
+    move_desktop_items_to_library(gCfg, res, L"", L"", L"", false);
     if (res.moved > 0 || res.added > 0) {
         for (auto& fr : gCfg.frames)
             for (int gi : fr.tabs)
@@ -2477,6 +2710,7 @@ static void ingest_desktop_now() {
                     auto_layout(gCfg.groups[gi], fr);
         rebuild_frames();
     }
+    refresh_native_icon_visibility();
     std::wstring msg = L"已把 " + std::to_wstring(res.moved) + L" 个桌面项目移入收纳库";
     if (res.added > 0) msg += L"（其中新发现 " + std::to_wstring(res.added) + L" 个）";
     msg += L"。";
@@ -2494,9 +2728,9 @@ static void ingest_desktop_now() {
 
 static void restore_desktop_now() {
     int r = MessageBoxW(gMain,
-        L"将把收纳库里的桌面项目移回原来的桌面位置，并把它们从收纳框中移除。\n\n"
-        L"这个操作会同时关闭“启动时自动收纳桌面项目”。是否继续？",
-        L"还原到桌面", MB_YESNO | MB_ICONQUESTION);
+        L"将把收纳库里的桌面项目全部移回原来的桌面位置，并从收纳框中移除。\n\n"
+        L"这些文件会留在桌面，不会被启动自动收纳再次抓回；新放到桌面的其他文件仍按设置处理。是否继续？",
+        L"全部移出到桌面", MB_YESNO | MB_ICONQUESTION);
     if (r != IDYES) return;
     DesktopRestoreResult res;
     restore_library_items(gCfg, res);
@@ -2507,18 +2741,19 @@ static void restore_desktop_now() {
                     auto_layout(gCfg.groups[gi], fr);
         rebuild_frames();
     }
+    refresh_native_icon_visibility();
     std::wstring msg;
     if (res.restored > 0)
         msg = L"已把 " + std::to_wstring(res.restored) + L" 个项目移回桌面。";
     else
-        msg = L"收纳库里没有可还原的桌面项目。";
+        msg = L"收纳库里没有可移出的桌面项目。";
     if (res.failed > 0) {
-        msg += L"\n\n有 " + std::to_wstring(res.failed) + L" 个项目还原失败：";
+        msg += L"\n\n有 " + std::to_wstring(res.failed) + L" 个项目移出失败：";
         append_failed_paths(msg, res.failedPaths);
     } else if (res.restored > 0) {
-        msg += L"\n\n“启动时自动收纳桌面项目”已关闭，可在设置 → 常规中重新打开。";
+        msg += L"\n\n它们会留在桌面，不会被自动收纳再次抓回。";
     }
-    MessageBoxW(gMain, msg.c_str(), L"还原到桌面",
+    MessageBoxW(gMain, msg.c_str(), L"全部移出到桌面",
                 MB_OK | (res.failed > 0 ? MB_ICONWARNING : MB_ICONINFORMATION));
 }
 
@@ -2529,7 +2764,7 @@ static void open_library_dir() {
 }
 
 static void apply_settings_global() {
-    desk::set_native_icons_visible(!gCfg.settings.hide_native_icons);
+    refresh_native_icon_visibility();
     ui::set_scale(gCfg.settings.frame_scale / 100.0f);
     ui::set_icon_size(gCfg.settings.icon_size);
     for (auto& f : gFrames) position_frame(f);
@@ -2721,6 +2956,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         IMAGE_ICON, 0, 0, LR_DEFAULTCOLOR | LR_DEFAULTSIZE));
     reg(CLASS_FRAME, FrameProc);
     reg(CLASS_ADD, AddProc);
+    reg(CLASS_RENAME, RenameProc);
     reg(CLASS_GHOST, DefWindowProcW);
     reg(CLASS_GUIDE, DefWindowProcW);
 
@@ -2734,7 +2970,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     for (auto& fr : gCfg.frames)
         for (int gi : fr.tabs)
             if (gi >= 0 && gi < (int)gCfg.groups.size()) auto_layout(gCfg.groups[gi], fr);
-    desk::set_native_icons_visible(!gCfg.settings.hide_native_icons);
+    refresh_native_icon_visibility();
 
     gMain = CreateWindowExW(0, CLASS_MAIN, L"XiaoU Desk",
                             WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);

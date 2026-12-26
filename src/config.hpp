@@ -64,6 +64,9 @@ struct AppConfig {
     AiSettings ai;
     bool initialized = false;
     int rules_version = 2;          // migration marker for built-in categories
+    // Desktop paths the user explicitly moved out of the library. Auto-ingest
+    // leaves them alone; a manual ingest or re-adding the file clears them.
+    std::vector<std::string> keep_on_desktop;
 };
 
 std::string config_path();
@@ -119,7 +122,27 @@ struct DesktopRestoreResult {
 void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
                                    const std::wstring& userDesktop = L"",
                                    const std::wstring& publicDesktop = L"",
-                                   const std::wstring& libraryRoot = L"");
+                                   const std::wstring& libraryRoot = L"",
+                                   bool honor_keep = true);
+
+// Move one top-level desktop path (for "add" / Explorer drop) into the
+// library. Returns false when the path is not a top-level desktop item or the
+// move fails. On success outPath is the new library path and outOrigin the
+// original desktop path.
+bool move_desktop_path_to_library(AppConfig& cfg, const std::wstring& source,
+                                  std::wstring& outPath, std::wstring& outOrigin);
+bool is_desktop_top_level_path(const std::wstring& path);
+
+// Move one item back to its original desktop path (or the user's Desktop as a
+// fallback). The item stays in its group; the caller removes it when desired.
+bool move_item_to_desktop(AppConfig& cfg, DeskItem& item,
+                          std::wstring& outPath, std::wstring& error);
+
+// Rename the real file/folder behind an item. newLabel follows display_name():
+// shortcut/program extensions stay hidden and are preserved. Origin is kept in
+// sync so a later restore uses the new name.
+bool rename_item(AppConfig& cfg, DeskItem& item, const std::wstring& newLabel,
+                 std::wstring& error);
 
 // Move library items back to their original desktop path (or the user's Desktop
 // when the original location is unavailable) and remove them from the frames.
