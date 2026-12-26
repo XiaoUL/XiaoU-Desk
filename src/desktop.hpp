@@ -53,9 +53,15 @@ struct ShellMenu {
     void release();
     bool handle(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result);
     void invoke(HWND owner, UINT id);
+    // True when a Shell menu id maps to the given verb (for example
+    // "opencontaining" = "打开文件所在的位置").
+    bool verb_is(UINT id, const wchar_t* verb) const;
 };
 
 bool build_shell_menu(HMENU menu, const std::wstring& path, UINT base, ShellMenu& out);
+// Multi-selection shell menu. Uses the Shell item array so the same menu applies
+// to every selected item (Open / Cut / Copy / Delete / Properties / extensions).
+bool build_shell_menu(HMENU menu, const std::vector<std::wstring>& paths, UINT base, ShellMenu& out);
 // Desktop/folder-background shell menu ("New", "View", "Refresh", "Paste"...).
 bool build_desktop_menu(HMENU menu, UINT base, ShellMenu& out);
 

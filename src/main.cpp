@@ -10,6 +10,7 @@
 #include <climits>
 #include <cstdio>
 #include <cwchar>
+#include <queue>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,16 @@ static const wchar_t* CLASS_GUIDE = L"DesktopButlerNativeGuide";
 #define IDM_ASSIGN_BASE    3000    // drop target picker: frame*100 + tab
 #define IDM_SHELL_BASE     4000
 
+// Resize hit edges (bit flags). The grid is anchored to the opposite edge while
+// dragging, exactly like a normal resizable window.
+enum ResizeEdge {
+    RE_NONE   = 0,
+    RE_LEFT   = 1,
+    RE_RIGHT  = 2,
+    RE_TOP    = 4,
+    RE_BOTTOM = 8,
+};
+
 struct Frame {
     int frameIndex = 0;
     HWND hwnd = nullptr;
@@ -67,8 +78,10 @@ struct Frame {
     POINT dragStart{};
     bool dragActive = false;
     bool resizing = false;
+    int resizeEdges = RE_NONE;
     POINT resizeStart{};
     POINT resizeStartScreen{};
+    RECT resizeStartRect{};
     int startCols = 4;
     int startRows = 4;
     bool dropActive = false;
@@ -79,6 +92,18 @@ struct Frame {
     float landP = 1.0f;
     DWORD landT0 = 0;
     int scrollRow = 0;        // top visible row of the virtual grid (wheel scrolling)
+
+    // Desktop-style multi-selection. Indexes refer to the active tab's group.
+    std::vector<int> selected;
+    int selectionAnchor = -1;
+    std::vector<int> dragItems;    // all items being dragged together
+    bool clickCollapse = false;    // multi-select click without drag -> single item
+    int clickCollapseIndex = -1;
+    bool marqueeActive = false;
+    bool marqueeAdd = false;       // Ctrl / Shift keeps the previous selection
+    POINT marqueeStart{};
+    POINT marqueeEnd{};
+    std::vector<int> marqueeBase;
 };
 
 // Dragging a tab out of a stacked frame (browser-style tab tear-off).
@@ -93,7 +118,7 @@ struct TabDragState {
 
 struct PendingDrop {
     bool active = false;
-    std::wstring path;
+    std::vector<std::wstring> paths;
     int srcFrame = -1;
     POINT local{};
     POINT pickPt{};
@@ -117,6 +142,12 @@ static HHOOK gMouseHook = nullptr;
 static DWORD gLastClickTime = 0;
 static POINT gLastClickPt{};
 static int gLastClickItem = -1;
+// Separate state for the low-level desktop double-click hook. Sharing the
+// frame's click timestamp made the hook overwrite it before the frame saw the
+// click, so the second click on any icon (even much later) looked like a
+// double-click and was swallowed instead of starting a drag.
+static DWORD gHookClickTime = 0;
+static POINT gHookClickPt{};
 static bool gDraggingWindow = false;
 static desk::ShellMenu gShell;
 static PendingDrop gDrop;
@@ -265,6 +296,91 @@ static POINT cell_at(POINT local, int tabCount) {
              (local.y - ui::content_top(tabCount) - ui::PAD_Y) / ui::CELL_H };
 }
 
+// ---- selection helpers -----------------------------------------------------
+static bool selection_has(const std::vector<int>& sel, int idx) {
+    return std::find(sel.begin(), sel.end(), idx) != sel.end();
+}
+
+static void clear_selection(Frame& f) {
+    f.selected.clear();
+    f.selectionAnchor = -1;
+    f.clickCollapse = false;
+    f.clickCollapseIndex = -1;
+}
+
+static int active_group_for_frame(int fi) {
+    if (fi < 0 || fi >= (int)gCfg.frames.size()) return -1;
+    return active_tab_group(gCfg.frames[fi]);
+}
+
+static void normalize_selection(Frame& f) {
+    if (f.frameIndex < 0 || f.frameIndex >= (int)gCfg.frames.size()) {
+        f.selected.clear(); f.selectionAnchor = -1;
+        return;
+    }
+    int gi = active_group_for_frame(f.frameIndex);
+    int n = gi >= 0 ? (int)gCfg.groups[gi].items.size() : 0;
+    std::sort(f.selected.begin(), f.selected.end());
+    f.selected.erase(std::unique(f.selected.begin(), f.selected.end()), f.selected.end());
+    f.selected.erase(std::remove_if(f.selected.begin(), f.selected.end(),
+        [&](int i) { return i < 0 || i >= n; }), f.selected.end());
+    if (f.selectionAnchor < 0 || f.selectionAnchor >= n) f.selectionAnchor = -1;
+    if (f.clickCollapseIndex < 0 || f.clickCollapseIndex >= n) {
+        f.clickCollapse = false; f.clickCollapseIndex = -1;
+    }
+}
+
+// Item indexes in display order (row, then column), used for Shift range select.
+static std::vector<int> display_order(int gi, const FrameCfg& fr) {
+    std::vector<int> out;
+    if (gi < 0 || gi >= (int)gCfg.groups.size()) return out;
+    const DeskGroup& g = gCfg.groups[gi];
+    out.reserve(g.items.size());
+    for (int i = 0; i < (int)g.items.size(); ++i) out.push_back(i);
+    std::sort(out.begin(), out.end(), [&](int a, int b) {
+        const DeskItem& ia = g.items[a];
+        const DeskItem& ib = g.items[b];
+        if (ia.row != ib.row) return ia.row < ib.row;
+        return ia.col < ib.col;
+    });
+    return out;
+}
+
+static void select_all_visible(Frame& f) {
+    if (f.frameIndex < 0 || f.frameIndex >= (int)gCfg.frames.size()) return;
+    FrameCfg& fr = gCfg.frames[f.frameIndex];
+    int gi = active_tab_group(fr);
+    if (gi < 0 || fr.collapsed) { clear_selection(f); return; }
+    std::vector<int> map;
+    tiles_for(gCfg.groups[gi], fr, &map, f.scrollRow);
+    f.selected = map;
+    std::sort(f.selected.begin(), f.selected.end());
+    f.selected.erase(std::unique(f.selected.begin(), f.selected.end()), f.selected.end());
+    f.selectionAnchor = f.selected.empty() ? -1 : f.selected.front();
+    f.clickCollapse = false;
+}
+
+static void select_range(Frame& f, int to) {
+    FrameCfg& fr = gCfg.frames[f.frameIndex];
+    int gi = active_tab_group(fr);
+    if (gi < 0 || to < 0 || to >= (int)gCfg.groups[gi].items.size()) return;
+    int anchor = f.selectionAnchor;
+    if (anchor < 0 || anchor >= (int)gCfg.groups[gi].items.size()) anchor = to;
+    auto order = display_order(gi, fr);
+    int pa = -1, pb = -1;
+    for (int i = 0; i < (int)order.size(); ++i) {
+        if (order[i] == anchor) pa = i;
+        if (order[i] == to) pb = i;
+    }
+    if (pa < 0 || pb < 0) { f.selected = { to }; return; }
+    if (pa > pb) std::swap(pa, pb);
+    f.selected.clear();
+    for (int i = pa; i <= pb; ++i) f.selected.push_back(order[i]);
+    std::sort(f.selected.begin(), f.selected.end());
+    f.selectionAnchor = anchor;
+    f.clickCollapse = false;
+}
+
 static std::vector<ui::TabLabel> tab_labels(const FrameCfg& fr) {
     std::vector<ui::TabLabel> out;
     for (size_t i = 0; i < fr.tabs.size(); ++i) {
@@ -278,20 +394,74 @@ static std::vector<ui::TabLabel> tab_labels(const FrameCfg& fr) {
     return out;
 }
 
+// Which window edges/corners is this client point on? The bottom-right grip is
+// treated as a corner. Border width follows the frame zoom level.
+static int resize_edges_at(const Frame& f, POINT local) {
+    if (f.frameIndex < 0 || f.frameIndex >= (int)gCfg.frames.size()) return RE_NONE;
+    const FrameCfg& fr = gCfg.frames[f.frameIndex];
+    if (fr.collapsed) return RE_NONE;
+    SIZE s = frame_size(fr);
+    int bw = s.cx - ui::SHADOW;
+    int bh = s.cy - ui::SHADOW;
+    int edge = std::max(5, ui::SHADOW - 1);
+    int grip = std::max(22, ui::CELL_W / 4);
+    int e = RE_NONE;
+    if (local.y >= 0 && local.y <= bh) {
+        if (local.x >= 0 && local.x <= edge) e |= RE_LEFT;
+        if (local.x >= bw - edge && local.x <= bw) e |= RE_RIGHT;
+    }
+    if (local.x >= 0 && local.x <= bw) {
+        if (local.y >= 0 && local.y <= edge) e |= RE_TOP;
+        if (local.y >= bh - edge && local.y <= bh) e |= RE_BOTTOM;
+    }
+    if (local.x >= bw - grip && local.x <= bw &&
+        local.y >= bh - grip && local.y <= bh)
+        e |= RE_RIGHT | RE_BOTTOM;
+    return e;
+}
+
+static void update_marquee_selection(Frame& f, POINT local) {
+    f.marqueeEnd = local;
+    int l = std::min(f.marqueeStart.x, local.x);
+    int r = std::max(f.marqueeStart.x, local.x);
+    int t = std::min(f.marqueeStart.y, local.y);
+    int b = std::max(f.marqueeStart.y, local.y);
+    std::vector<int> sel = f.marqueeBase;
+    int gi = active_group_for_frame(f.frameIndex);
+    if (gi >= 0) {
+        const FrameCfg& fr = gCfg.frames[f.frameIndex];
+        std::vector<int> map;
+        auto tiles = tiles_for(gCfg.groups[gi], fr, &map, f.scrollRow);
+        for (size_t i = 0; i < tiles.size(); ++i) {
+            RECT tr = ui::tile_rect(tiles[i].col, tiles[i].row, (int)fr.tabs.size());
+            if (tr.left < r && tr.right > l && tr.top < b && tr.bottom > t)
+                sel.push_back(map[i]);
+        }
+    }
+    std::sort(sel.begin(), sel.end());
+    sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
+    f.selected = std::move(sel);
+    f.selectionAnchor = f.selected.empty() ? -1 : f.selected.front();
+    f.hoverIndex = -1;
+}
+
 static void redraw(Frame& f) {
     if (!f.hwnd || !IsWindow(f.hwnd)) return;
     if (f.frameIndex >= (int)gCfg.frames.size()) return;
+    normalize_selection(f);
     const FrameCfg& fr = gCfg.frames[f.frameIndex];
     int gi = active_tab_group(fr);
     SIZE s = frame_size(fr);
     int hover = -1, drag = -1;
     std::vector<int> map;
     std::vector<ui::Tile> tiles;
+    std::vector<int> selectedTiles;
     if (gi >= 0) {
         tiles = tiles_for(gCfg.groups[gi], fr, &map, f.scrollRow);
         for (size_t i = 0; i < map.size(); ++i) {
             if (map[i] == f.hoverIndex) hover = (int)i;
             if (map[i] == f.dragIndex && f.dragActive) drag = (int)i;
+            if (selection_has(f.selected, map[i])) selectedTiles.push_back((int)i);
         }
     }
     std::wstring title = gi >= 0 ? desk::utf8_to_wide(gCfg.groups[gi].name) : L"收纳框";
@@ -301,12 +471,21 @@ static void redraw(Frame& f) {
         title += tail;
     }
     int totalRows = gi >= 0 ? layout_rows(gCfg.groups[gi], fr) : fr.rows;
+    RECT marquee{};
+    if (f.marqueeActive) {
+        RECT r{ f.marqueeStart.x, f.marqueeStart.y, f.marqueeEnd.x, f.marqueeEnd.y };
+        marquee.left = std::min(r.left, r.right);
+        marquee.right = std::max(r.left, r.right);
+        marquee.top = std::min(r.top, r.bottom);
+        marquee.bottom = std::max(r.top, r.bottom);
+    }
     ui::paint_layered(f.hwnd, s.cx, s.cy, [&](HDC hdc) {
         ui::draw_frame(hdc, s.cx, s.cy, title, fr.theme, fr.custom_color, fr.use_custom,
                        fr.opacity, fr.collapsed, tab_labels(fr), tiles,
                        hover, drag, f.dropActive, f.tabBtnHover,
                        f.pulse, f.landTile, f.landP,
-                       f.scrollRow, totalRows, fr.rows);
+                       f.scrollRow, totalRows, fr.rows,
+                       selectedTiles, f.marqueeActive ? &marquee : nullptr);
     });
 }
 
@@ -320,6 +499,54 @@ static void position_frame(Frame& f) {
     SetWindowPos(f.hwnd, nullptr, fr.x, fr.y, s.cx, s.cy,
                  SWP_NOACTIVATE | SWP_NOZORDER);
     redraw(f);
+}
+
+// Apply one resize delta. The opposite edge stays fixed (normal window resize),
+// the grid size snaps to whole cells, and the frame never leaves its monitor.
+static void apply_frame_resize(Frame& f, int dx, int dy) {
+    if (f.frameIndex < 0 || f.frameIndex >= (int)gCfg.frames.size()) return;
+    FrameCfg& fr = gCfg.frames[f.frameIndex];
+    int edges = f.resizeEdges;
+    if (edges == RE_NONE) return;
+    int tabCount = (int)fr.tabs.size();
+    int cols = f.startCols, rows = f.startRows;
+
+    RECT work{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+    HMONITOR mon = MonitorFromRect(&f.resizeStartRect, MONITOR_DEFAULTTONEAREST);
+    if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+
+    int dw = (edges & RE_RIGHT) ? dx : ((edges & RE_LEFT) ? -dx : 0);
+    int dh = (edges & RE_BOTTOM) ? dy : ((edges & RE_TOP) ? -dy : 0);
+    if (edges & (RE_LEFT | RE_RIGHT)) {
+        cols = std::clamp(f.startCols + (dw + ui::CELL_W / 2) / ui::CELL_W, 1, 10);
+        int maxWidth = (edges & RE_LEFT)
+            ? f.resizeStartRect.right - work.left
+            : work.right - f.resizeStartRect.left;
+        int maxCols = std::max(1, (maxWidth - ui::PAD_X * 2 - ui::SHADOW) / ui::CELL_W);
+        cols = std::min(cols, maxCols);
+    }
+    if (edges & (RE_TOP | RE_BOTTOM)) {
+        rows = std::clamp(f.startRows + (dh + ui::CELL_H / 2) / ui::CELL_H, 1, 12);
+        int overhead = ui::content_top(tabCount) + ui::PAD_Y + ui::PAD_BOTTOM + ui::SHADOW;
+        int maxHeight = (edges & RE_TOP)
+            ? f.resizeStartRect.bottom - work.top
+            : work.bottom - f.resizeStartRect.top;
+        int maxRows = std::max(1, (maxHeight - overhead) / ui::CELL_H);
+        rows = std::min(rows, maxRows);
+    }
+
+    int fw = ui::frame_width(cols);
+    int fh = ui::frame_height(rows, tabCount);
+    int nx = (edges & RE_LEFT) ? f.resizeStartRect.right - fw : f.resizeStartRect.left;
+    int ny = (edges & RE_TOP) ? f.resizeStartRect.bottom - fh : f.resizeStartRect.top;
+    nx = std::clamp(nx, (int)work.left, std::max((int)work.left, (int)work.right - fw));
+    ny = std::clamp(ny, (int)work.top, std::max((int)work.top, (int)work.bottom - fh));
+    if (cols == fr.cols && rows == fr.rows && nx == fr.x && ny == fr.y) return;
+    fr.cols = cols; fr.rows = rows; fr.x = nx; fr.y = ny;
+    int gi = active_tab_group(fr);
+    if (gi >= 0) auto_layout(gCfg.groups[gi], fr);
+    position_frame(f);
 }
 
 // A stacked frame resizes to fit whichever tab is currently shown.
@@ -338,6 +565,53 @@ static void fit_rows(FrameCfg& fr) {
 static Frame* frame_by_index(int fi) {
     for (auto& f : gFrames) if (f.frameIndex == fi) return &f;
     return nullptr;
+}
+
+// Two frames stacked vertically: the lower one's top edge sits on the upper
+// one's bottom edge and they share horizontal space.
+static bool is_below(const RECT& upper, const RECT& lower) {
+    return abs(lower.top - upper.bottom) <= 2 &&
+           std::min(upper.right, lower.right) > std::max(upper.left, lower.left);
+}
+
+// Collapsing / expanding a frame changes its height. Move the whole vertical
+// chain below it by the same delta so snapped frames stay glued together and
+// no empty gap (or overlap) is left behind.
+static void toggle_collapsed(Frame& f) {
+    if (f.frameIndex < 0 || f.frameIndex >= (int)gCfg.frames.size() || !f.hwnd) return;
+    RECT oldRect{};
+    if (!GetWindowRect(f.hwnd, &oldRect)) return;
+    FrameCfg& fr = gCfg.frames[f.frameIndex];
+    fr.collapsed = !fr.collapsed;
+    int delta = frame_size(fr).cy - (oldRect.bottom - oldRect.top);
+
+    std::vector<RECT> rectByFi(gCfg.frames.size());
+    for (auto& ff : gFrames) {
+        if (ff.frameIndex < 0 || ff.frameIndex >= (int)gCfg.frames.size() || !ff.hwnd) continue;
+        GetWindowRect(ff.hwnd, &rectByFi[ff.frameIndex]);
+    }
+
+    std::vector<bool> seen(gCfg.frames.size(), false);
+    std::vector<int> moved;
+    std::queue<int> q;
+    if (f.frameIndex < (int)seen.size()) { seen[f.frameIndex] = true; q.push(f.frameIndex); }
+    while (!q.empty()) {
+        int cur = q.front(); q.pop();
+        for (int j = 0; j < (int)gCfg.frames.size(); ++j) {
+            if (seen[j]) continue;
+            if (!is_below(rectByFi[cur], rectByFi[j])) continue;
+            seen[j] = true;
+            moved.push_back(j);
+            q.push(j);
+        }
+    }
+
+    if (delta != 0)
+        for (int fi : moved) gCfg.frames[fi].y += delta;
+    if (Frame* self = frame_by_index(f.frameIndex)) position_frame(*self);
+    for (int fi : moved)
+        if (Frame* lower = frame_by_index(fi)) position_frame(*lower);
+    save_config(gCfg);
 }
 
 static void redraw_all() { for (auto& f : gFrames) redraw(f); }
@@ -742,7 +1016,7 @@ static void move_tab_to_frame(int srcFi, int tab, int dstFi) {
         df.collapsed = false;
         save_config(gCfg);
         Frame* f = frame_by_index(dstFi);
-        if (f) position_frame(*f);
+        if (f) { clear_selection(*f); position_frame(*f); }
         pulse_frame(dstFi);
         return;
     }
@@ -773,18 +1047,63 @@ static void show_item_menu(HWND hwnd, int fi, int itemIndex, POINT pt) {
     gMenuFrame = fi;
     gMenuItem = itemIndex;
     gMenuTab = -1;
-    if (fi >= (int)gCfg.frames.size()) return;
+    if (fi < 0 || fi >= (int)gCfg.frames.size()) return;
     int gi = active_tab_group(gCfg.frames[fi]);
     if (gi < 0 || itemIndex < 0 || itemIndex >= (int)gCfg.groups[gi].items.size()) return;
-    std::wstring path = desk::utf8_to_wide(gCfg.groups[gi].items[itemIndex].path);
+    Frame* f = frame_by_index(fi);
+    if (!f) return;
+    normalize_selection(*f);
+    if (!selection_has(f->selected, itemIndex)) {
+        f->selected = { itemIndex };
+        f->selectionAnchor = itemIndex;
+    }
+    std::vector<int> chosen = f->selected;
+    std::vector<std::wstring> paths;
+    paths.reserve(chosen.size());
+    for (int idx : chosen) {
+        if (idx < 0 || idx >= (int)gCfg.groups[gi].items.size()) continue;
+        paths.push_back(desk::utf8_to_wide(gCfg.groups[gi].items[idx].path));
+    }
+    if (paths.empty()) return;
+    redraw(*f);
 
     HMENU menu = CreatePopupMenu();
     gShell.release();
-    bool shell = desk::build_shell_menu(menu, path, IDM_SHELL_BASE, gShell);
-    if (shell) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_ITEM, L"打开(O)");
-    AppendMenuW(menu, MF_STRING, IDM_REVEAL_ITEM, L"在资源管理器中显示");
-    AppendMenuW(menu, MF_STRING, IDM_COPY_PATH, L"复制文件路径");
+    bool shell = paths.size() == 1
+        ? desk::build_shell_menu(menu, paths[0], IDM_SHELL_BASE, gShell)
+        : desk::build_shell_menu(menu, paths, IDM_SHELL_BASE, gShell);
+    int revealPos = -1;
+    if (shell) {
+        // Explorer's own opencontaining command does nothing when invoked
+        // from this menu owner. Replace that exact item in place with our
+        // SHOpenFolderAndSelectItems implementation.
+        int n = GetMenuItemCount(menu);
+        for (int i = 0; i < n; ++i) {
+            MENUITEMINFOW mii{};
+            mii.cbSize = sizeof(mii);
+            mii.fMask = MIIM_ID;
+            if (!GetMenuItemInfoW(menu, i, TRUE, &mii)) continue;
+            if (gShell.verb_is(mii.wID, L"opencontaining")) {
+                revealPos = i;
+                break;
+            }
+        }
+        if (revealPos >= 0) {
+            DeleteMenu(menu, revealPos, MF_BYPOSITION);
+            InsertMenuW(menu, revealPos, MF_BYPOSITION | MF_STRING,
+                        IDM_REVEAL_ITEM, L"打开文件所在的位置");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (revealPos < 0)
+            AppendMenuW(menu, MF_STRING, IDM_REVEAL_ITEM, L"打开文件所在的位置");
+    } else {
+        AppendMenuW(menu, MF_STRING, IDM_OPEN_ITEM,
+                    paths.size() > 1 ? L"打开所选项目" : L"打开(O)");
+        AppendMenuW(menu, MF_STRING, IDM_REVEAL_ITEM, L"打开文件所在的位置");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(menu, MF_STRING, IDM_COPY_PATH,
+                paths.size() > 1 ? L"复制所选文件路径" : L"复制文件路径");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     HMENU moveMenu = CreateMenu();
@@ -793,8 +1112,7 @@ static void show_item_menu(HWND hwnd, int fi, int itemIndex, POINT pt) {
         for (size_t j = 0; j < gCfg.frames.size(); ++j)
             for (int t : gCfg.frames[j].tabs) if (t == (int)k) ownerFrame = (int)j;
         wchar_t buf[160];
-        swprintf(buf, 160, L"%ls%ls", desk::utf8_to_wide(gCfg.groups[k].name).c_str(),
-                 ownerFrame >= 0 ? (wchar_t*)L"" : L"");
+        swprintf(buf, 160, L"%ls", desk::utf8_to_wide(gCfg.groups[k].name).c_str());
         if (ownerFrame >= 0) {
             wchar_t b2[192];
             swprintf(b2, 192, L"%ls  (框 %d)", buf, ownerFrame + 1);
@@ -804,8 +1122,10 @@ static void show_item_menu(HWND hwnd, int fi, int itemIndex, POINT pt) {
             AppendMenuW(moveMenu, MF_STRING, IDM_MOVE_BASE + (int)k, buf);
         }
     }
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)moveMenu, L"分配到分组");
-    AppendMenuW(menu, MF_STRING, IDM_REMOVE_ITEM, L"从收纳框移出");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)moveMenu,
+                paths.size() > 1 ? L"分配所选到分组" : L"分配到分组");
+    AppendMenuW(menu, MF_STRING, IDM_REMOVE_ITEM,
+                paths.size() > 1 ? L"从收纳框移出所选" : L"从收纳框移出");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置…");
 
@@ -933,35 +1253,86 @@ static void show_tab_menu(HWND hwnd, int fi, int tab, POINT pt) {
 
 static void handle_menu_command(int id);
 
-static void move_item_to_group(int srcGroup, int itemIndex, int dstGroup, POINT local = { -1, -1 }) {
+static bool is_path_in(const std::vector<DeskItem>& items, const std::string& path) {
+    for (const auto& it : items) if (it.path == path) return true;
+    return false;
+}
+
+// Append a batch to a group and place it in free cells, starting at the drop
+// cell when useLocal is true. Existing icons stay put; occupied cells are skipped.
+static void place_incoming(DeskGroup& g, FrameCfg& fr, std::vector<DeskItem> incoming,
+                           bool useLocal, POINT local, int tabCount, int scrollRow) {
+    if (incoming.empty()) return;
+    int lr = std::max(fr.rows, ((int)g.items.size() + (int)incoming.size() + fr.cols - 1) / fr.cols);
+    for (const auto& it : g.items) if (it.row >= lr) lr = it.row + 1;
+    lr = std::max(lr, 1);
+    std::vector<std::vector<bool>> used((size_t)lr, std::vector<bool>((size_t)fr.cols, false));
+    for (const auto& it : g.items)
+        if (it.col >= 0 && it.col < fr.cols && it.row >= 0 && it.row < lr)
+            used[it.row][it.col] = true;
+
+    int startCol = 0, startRow = 0;
+    if (useLocal) {
+        POINT c = cell_at(local, tabCount);
+        startCol = std::clamp((int)c.x, 0, fr.cols - 1);
+        startRow = std::clamp((int)c.y + scrollRow, 0, lr - 1);
+    }
+    for (auto& di : incoming) {
+        di.col = -1; di.row = -1;
+        bool placed = false;
+        for (int phase = 0; phase < 2 && !placed; ++phase) {
+            int r0 = phase == 0 ? startRow : 0;
+            int r1 = phase == 0 ? lr : startRow;
+            for (int r = r0; r < r1 && !placed; ++r) {
+                int c0 = (phase == 0 && r == startRow) ? startCol : 0;
+                for (int c = c0; c < fr.cols && !placed; ++c) {
+                    if (used[r][c]) continue;
+                    di.col = c; di.row = r; used[r][c] = true; placed = true;
+                }
+            }
+        }
+    }
+    for (auto& di : incoming) g.items.push_back(di);
+    auto_layout(g, fr);
+}
+
+static void move_items_to_group(int srcGroup, const std::vector<int>& indices, int dstGroup) {
     if (srcGroup < 0 || srcGroup >= (int)gCfg.groups.size()) return;
     if (dstGroup < 0 || dstGroup >= (int)gCfg.groups.size()) return;
-    if (itemIndex < 0 || itemIndex >= (int)gCfg.groups[srcGroup].items.size()) return;
-    DeskItem di = gCfg.groups[srcGroup].items[itemIndex];
-    gCfg.groups[srcGroup].items.erase(gCfg.groups[srcGroup].items.begin() + itemIndex);
-    // find the frame that owns the destination group
-    int dstFrame = -1, tabCount = 1;
+    if (srcGroup == dstGroup) return;
+    std::vector<int> chosen = indices;
+    std::sort(chosen.begin(), chosen.end());
+    chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
+    chosen.erase(std::remove_if(chosen.begin(), chosen.end(), [&](int i) {
+        return i < 0 || i >= (int)gCfg.groups[srcGroup].items.size();
+    }), chosen.end());
+    if (chosen.empty()) return;
+
+    std::vector<DeskItem> incoming;
+    incoming.reserve(chosen.size());
+    for (int i : chosen) incoming.push_back(gCfg.groups[srcGroup].items[i]);
+    for (int i = (int)chosen.size() - 1; i >= 0; --i)
+        gCfg.groups[srcGroup].items.erase(gCfg.groups[srcGroup].items.begin() + chosen[i]);
+
+    int dstFrame = -1, dstTab = -1;
     for (size_t j = 0; j < gCfg.frames.size(); ++j)
-        for (int t : gCfg.frames[j].tabs)
-            if (t == dstGroup) { dstFrame = (int)j; tabCount = (int)gCfg.frames[j].tabs.size(); }
+        for (size_t t = 0; t < gCfg.frames[j].tabs.size(); ++t)
+            if (gCfg.frames[j].tabs[t] == dstGroup) {
+                dstFrame = (int)j; dstTab = (int)t;
+            }
     if (dstFrame >= 0) {
         FrameCfg& fr = gCfg.frames[dstFrame];
         Frame* tf = frame_by_index(dstFrame);
         int sr = tf ? tf->scrollRow : 0;
-        if (local.x >= 0 && local.y >= 0) {
-            POINT c = cell_at(local, tabCount);
-            if (c.x >= 0 && c.x < fr.cols && c.y >= 0 && c.y < fr.rows) {
-                int realRow = c.y + sr;
-                bool occupied = false;
-                for (const auto& it : gCfg.groups[dstGroup].items)
-                    if (it.col == c.x && it.row == realRow) occupied = true;
-                if (!occupied) { di.col = c.x; di.row = realRow; }
-                else { di.col = -1; di.row = -1; }
-            } else { di.col = -1; di.row = -1; }
-        } else { di.col = -1; di.row = -1; }
-        auto_layout(gCfg.groups[dstGroup], fr);
+        place_incoming(gCfg.groups[dstGroup], fr, std::move(incoming), false,
+                       { 0, 0 }, (int)fr.tabs.size(), sr);
         fit_rows(fr);
+        (void)dstTab;
+    } else {
+        for (auto& di : incoming) gCfg.groups[dstGroup].items.push_back(di);
     }
+
+    for (auto& f : gFrames) clear_selection(f);
     save_config(gCfg);
     for (auto& f : gFrames) {
         if (f.frameIndex == dstFrame) position_frame(f);
@@ -970,36 +1341,74 @@ static void move_item_to_group(int srcGroup, int itemIndex, int dstGroup, POINT 
     animate_landing(dstFrame, dstGroup);
 }
 
-static void finish_drop(int dstFrame, int tabIndex, POINT local) {
-    if (!gDrop.active) return;
+static void finish_drop_paths(int dstFrame, int tabIndex, POINT local,
+                              const std::vector<std::wstring>& paths) {
     if (dstFrame < 0 || dstFrame >= (int)gCfg.frames.size()) return;
     FrameCfg& fr = gCfg.frames[dstFrame];
     if (tabIndex < 0 || tabIndex >= (int)fr.tabs.size()) return;
     int dstGroup = fr.tabs[tabIndex];
-    // remove the item from whichever group currently owns this path
-    std::string u = desk::wide_to_utf8(gDrop.path);
+    std::vector<std::string> utf8s;
+    for (const auto& p : paths) {
+        std::string u = desk::wide_to_utf8(p);
+        if (u.empty() || std::find(utf8s.begin(), utf8s.end(), u) != utf8s.end()) continue;
+        bool exists = false;
+        for (const auto& g : gCfg.groups) if (is_path_in(g.items, u)) { exists = true; break; }
+        if (exists) utf8s.push_back(u);
+    }
+    if (utf8s.empty()) { gDrop.active = false; return; }
+    std::vector<DeskItem> incoming;
+    for (const auto& u : utf8s) {
+        DeskItem di; di.path = u;
+        incoming.push_back(di);
+    }
     for (auto& g : gCfg.groups)
         g.items.erase(std::remove_if(g.items.begin(), g.items.end(),
-            [&](const DeskItem& it) { return it.path == u; }), g.items.end());
-    DeskItem di; di.path = u;
+            [&](const DeskItem& it) { return std::find(utf8s.begin(), utf8s.end(), it.path) != utf8s.end(); }),
+            g.items.end());
     Frame* tf = frame_by_index(dstFrame);
     int sr = tf ? tf->scrollRow : 0;
-    POINT c = cell_at(local, (int)fr.tabs.size());
-    bool occupied = false;
-    if (c.x >= 0 && c.x < fr.cols && c.y >= 0 && c.y < fr.rows) {
-        int realRow = c.y + sr;
-        for (const auto& it : gCfg.groups[dstGroup].items)
-            if (it.col == c.x && it.row == realRow) occupied = true;
-        if (!occupied) { di.col = c.x; di.row = realRow; }
-    }
-    gCfg.groups[dstGroup].items.push_back(di);
+    place_incoming(gCfg.groups[dstGroup], fr, std::move(incoming), true,
+                   local, (int)fr.tabs.size(), sr);
     fr.active = tabIndex;
-    auto_layout(gCfg.groups[dstGroup], fr);
     fit_rows(fr);
-    gDrop.active = false;
+    gDrop = PendingDrop{};
+    for (auto& f : gFrames) {
+        clear_selection(f);
+        f.dropActive = false;
+        position_frame(f);
+    }
     save_config(gCfg);
-    for (auto& f : gFrames) { f.dropActive = false; position_frame(f); }
     animate_landing(dstFrame, dstGroup);
+}
+
+static void finish_drop(int dstFrame, int tabIndex, POINT local) {
+    if (!gDrop.active) return;
+    std::vector<std::wstring> paths = gDrop.paths;
+    finish_drop_paths(dstFrame, tabIndex, local, paths);
+}
+
+static std::vector<int> current_menu_selection() {
+    if (gMenuFrame < 0 || gMenuFrame >= (int)gCfg.frames.size()) return {};
+    Frame* f = frame_by_index(gMenuFrame);
+    if (!f) return {};
+    normalize_selection(*f);
+    if (f->selected.empty() && gMenuItem >= 0) {
+        int gi = active_group_for_frame(gMenuFrame);
+        if (gi >= 0 && gMenuItem < (int)gCfg.groups[gi].items.size())
+            f->selected = { gMenuItem };
+    }
+    return f->selected;
+}
+
+static void reveal_current_selection() {
+    int gi = active_group_for_frame(gMenuFrame);
+    std::vector<int> chosen = current_menu_selection();
+    if (gi < 0) return;
+    for (int idx : chosen) {
+        if (idx < 0 || idx >= (int)gCfg.groups[gi].items.size()) continue;
+        desk::reveal(desk::utf8_to_wide(gCfg.groups[gi].items[idx].path));
+        return;
+    }
 }
 
 static void handle_menu_command(int id) {
@@ -1009,6 +1418,13 @@ static void handle_menu_command(int id) {
         return;
     }
     if (id >= IDM_SHELL_BASE && id < IDM_SHELL_BASE + 1000) {
+        // Explorer's own "Open file location" uses the "opencontaining" verb.
+        // Route it through our SHOpenFolderAndSelectItems implementation; the
+        // verb is not reliable when invoked from a third-party window.
+        if (gShell.verb_is(id, L"opencontaining")) {
+            reveal_current_selection();
+            return;
+        }
         gShell.invoke(gMain, id);
         return;
     }
@@ -1021,15 +1437,16 @@ static void handle_menu_command(int id) {
                 gCfg.frames[fi].active = tab;
                 save_config(gCfg);
                 Frame* f = frame_by_index(fi);
-                if (f) position_frame(*f);
+                if (f) { clear_selection(*f); position_frame(*f); }
             }
         }
         return;
     }
     if (id >= IDM_MOVE_BASE && id < IDM_MOVE_BASE + 100) {
-        if (gMenuFrame >= 0 && gMenuItem >= 0) {
+        if (gMenuFrame >= 0 && gMenuFrame < (int)gCfg.frames.size()) {
             int src = active_tab_group(gCfg.frames[gMenuFrame]);
-            move_item_to_group(src, gMenuItem, id - IDM_MOVE_BASE);
+            std::vector<int> chosen = current_menu_selection();
+            if (!chosen.empty()) move_items_to_group(src, chosen, id - IDM_MOVE_BASE);
         }
         return;
     }
@@ -1059,7 +1476,7 @@ static void handle_menu_command(int id) {
         PostMessageW(gMain, WM_OPEN_SETTINGS, 0, 0);
         break;
     case IDM_ARRANGE:
-        if (gMenuFrame < (int)gCfg.frames.size()) {
+        if (gMenuFrame >= 0 && gMenuFrame < (int)gCfg.frames.size()) {
             FrameCfg& fr = gCfg.frames[gMenuFrame];
             int gi = active_tab_group(fr);
             if (gi >= 0) {
@@ -1071,47 +1488,58 @@ static void handle_menu_command(int id) {
             }
         }
         break;
-    case IDM_OPEN_ITEM:
-        if (gMenuFrame >= 0 && gMenuItem >= 0) {
-            int gi = active_tab_group(gCfg.frames[gMenuFrame]);
-            if (gi >= 0 && gMenuItem < (int)gCfg.groups[gi].items.size())
-                desk::launch(desk::utf8_to_wide(gCfg.groups[gi].items[gMenuItem].path));
-        }
+    case IDM_OPEN_ITEM: {
+        int gi = active_group_for_frame(gMenuFrame);
+        std::vector<int> chosen = current_menu_selection();
+        if (gi >= 0)
+            for (int idx : chosen)
+                if (idx >= 0 && idx < (int)gCfg.groups[gi].items.size())
+                    desk::launch(desk::utf8_to_wide(gCfg.groups[gi].items[idx].path));
         break;
+    }
     case IDM_REVEAL_ITEM:
-        if (gMenuFrame >= 0 && gMenuItem >= 0) {
-            int gi = active_tab_group(gCfg.frames[gMenuFrame]);
-            if (gi >= 0 && gMenuItem < (int)gCfg.groups[gi].items.size())
-                desk::reveal(desk::utf8_to_wide(gCfg.groups[gi].items[gMenuItem].path));
-        }
+        reveal_current_selection();
         break;
     case IDM_COPY_PATH: {
-        if (gMenuFrame >= 0 && gMenuItem >= 0) {
-            int gi = active_tab_group(gCfg.frames[gMenuFrame]);
-            if (gi >= 0 && gMenuItem < (int)gCfg.groups[gi].items.size()) {
-                std::wstring p = desk::utf8_to_wide(gCfg.groups[gi].items[gMenuItem].path);
-                if (OpenClipboard(gMain)) {
-                    EmptyClipboard();
-                    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (p.size() + 1) * sizeof(wchar_t));
-                    if (h) { wcscpy((wchar_t*)GlobalLock(h), p.c_str()); GlobalUnlock(h);
-                             SetClipboardData(CF_UNICODETEXT, h); }
-                    CloseClipboard();
+        int gi = active_group_for_frame(gMenuFrame);
+        std::vector<int> chosen = current_menu_selection();
+        if (gi >= 0 && !chosen.empty()) {
+            std::wstring text;
+            for (int idx : chosen) {
+                if (idx < 0 || idx >= (int)gCfg.groups[gi].items.size()) continue;
+                if (!text.empty()) text += L"\r\n";
+                text += desk::utf8_to_wide(gCfg.groups[gi].items[idx].path);
+            }
+            if (!text.empty() && OpenClipboard(gMain)) {
+                EmptyClipboard();
+                HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+                if (h) {
+                    wcscpy((wchar_t*)GlobalLock(h), text.c_str());
+                    GlobalUnlock(h);
+                    SetClipboardData(CF_UNICODETEXT, h);
                 }
+                CloseClipboard();
             }
         }
         break;
     }
-    case IDM_REMOVE_ITEM:
-        if (gMenuFrame >= 0 && gMenuItem >= 0) {
-            int gi = active_tab_group(gCfg.frames[gMenuFrame]);
-            if (gi >= 0 && gMenuItem < (int)gCfg.groups[gi].items.size()) {
-                gCfg.groups[gi].items.erase(gCfg.groups[gi].items.begin() + gMenuItem);
-                save_config(gCfg);
-                Frame* f = frame_by_index(gMenuFrame);
-                if (f) position_frame(*f);
+    case IDM_REMOVE_ITEM: {
+        int gi = active_group_for_frame(gMenuFrame);
+        std::vector<int> chosen = current_menu_selection();
+        if (gi >= 0 && !chosen.empty()) {
+            std::sort(chosen.begin(), chosen.end());
+            chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
+            for (int i = (int)chosen.size() - 1; i >= 0; --i) {
+                int idx = chosen[i];
+                if (idx >= 0 && idx < (int)gCfg.groups[gi].items.size())
+                    gCfg.groups[gi].items.erase(gCfg.groups[gi].items.begin() + idx);
             }
+            save_config(gCfg);
+            Frame* f = frame_by_index(gMenuFrame);
+            if (f) { clear_selection(*f); position_frame(*f); }
         }
         break;
+    }
     case IDM_NEW_FRAME:
         new_frame();
         break;
@@ -1144,6 +1572,9 @@ static void handle_menu_command(int id) {
 }
 
 static void show_tray_menu() {
+    gMenuFrame = gFrames.empty() ? -1 : 0;
+    gMenuItem = -1;
+    gMenuTab = -1;
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置…");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"— 收纳框 —");
@@ -1250,12 +1681,35 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCHITTEST: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         POINT local = pt; ScreenToClient(hwnd, &local);
+        // Border zones stay client-side so the grid snaps to whole cells; they
+        // must be checked before the title bar or they would become a move.
+        if (resize_edges_at(*f, local) != RE_NONE) return HTCLIENT;
         if (local.y < ui::TITLE_H) {
             int btn = ui::title_button_at(local.x, local.y, fs.cx);
             if (btn != ui::BTN_NONE) return HTCLIENT;
             return HTCAPTION;
         }
         return HTCLIENT;
+    }
+    case WM_SETCURSOR: {
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT p{}; GetCursorPos(&p); ScreenToClient(hwnd, &p);
+            int e = resize_edges_at(*f, p);
+            if (e != RE_NONE) {
+                LPCTSTR id = IDC_ARROW;
+                bool x = (e & (RE_LEFT | RE_RIGHT)) != 0;
+                bool y = (e & (RE_TOP | RE_BOTTOM)) != 0;
+                if (x && y) {
+                    bool nwse = ((e & RE_LEFT) && (e & RE_TOP)) ||
+                                ((e & RE_RIGHT) && (e & RE_BOTTOM));
+                    id = nwse ? IDC_SIZENWSE : IDC_SIZENESW;
+                } else if (x) id = IDC_SIZEWE;
+                else if (y) id = IDC_SIZENS;
+                SetCursor(LoadCursorW(nullptr, id));
+                return TRUE;
+            }
+        }
+        break;
     }
     case WM_MOUSEWHEEL: {
         if (gi < 0 || fr.collapsed) return 0;
@@ -1330,14 +1784,25 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONDOWN: {
         POINT local = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int edges = resize_edges_at(*f, local);
+        if (edges != RE_NONE) {
+            SetFocus(hwnd);
+            f->resizing = true;
+            f->resizeEdges = edges;
+            f->resizeStart = local;
+            f->resizeStartScreen = local; ClientToScreen(hwnd, &f->resizeStartScreen);
+            GetWindowRect(hwnd, &f->resizeStartRect);
+            f->startCols = fr.cols;
+            f->startRows = fr.rows;
+            SetCapture(hwnd);
+            return 0;
+        }
         if (local.y < ui::TITLE_H) {
             int btn = ui::title_button_at(local.x, local.y, fs.cx);
             if (btn == ui::BTN_ADD) { PostMessageW(gMain, WM_OPEN_ADD, (WPARAM)fi, 0); return 0; }
             if (btn == ui::BTN_SETTINGS) { PostMessageW(gMain, WM_OPEN_SETTINGS, 0, 0); return 0; }
             if (btn == ui::BTN_COLLAPSE) {
-                fr.collapsed = !fr.collapsed;
-                position_frame(*f);
-                save_config(gCfg);
+                toggle_collapsed(*f);
                 return 0;
             }
             return 0; // HTCAPTION handled by the system
@@ -1364,19 +1829,41 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (fr.collapsed || gi < 0) return 0;
-        int bw = fs.cx - ui::SHADOW, bh = fs.cy - ui::SHADOW;
-        int gripHit = std::max(26, ui::CELL_W / 3);   // zoom-aware grab area
-        if (local.x >= bw - gripHit && local.y >= bh - gripHit) {
-            f->resizing = true;
-            f->resizeStart = local;
-            f->resizeStartScreen = local; ClientToScreen(hwnd, &f->resizeStartScreen);
-            f->startCols = fr.cols;
-            f->startRows = fr.rows;
-            SetCapture(hwnd);
-            return 0;
-        }
+
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         int idx = tile_at(*f, local);
         if (idx >= 0) {
+            SetFocus(hwnd);
+            f->hoverIndex = idx;
+            if (ctrl) {
+                auto it = std::find(f->selected.begin(), f->selected.end(), idx);
+                if (it == f->selected.end()) f->selected.push_back(idx);
+                else f->selected.erase(it);
+                f->selectionAnchor = idx;
+                f->clickCollapse = false;
+                redraw(*f);
+                return 0;
+            }
+            if (shift) {
+                select_range(*f, idx);
+                redraw(*f);
+                return 0;
+            }
+            bool wasSelected = selection_has(f->selected, idx);
+            if (!wasSelected) {
+                f->selected = { idx };
+                f->clickCollapse = false;
+            } else if (f->selected.size() > 1) {
+                // Keep the multi-selection so it can be dragged; collapse on a
+                // plain click (no drag) in WM_LBUTTONUP.
+                f->clickCollapse = true;
+                f->clickCollapseIndex = idx;
+            } else {
+                f->clickCollapse = false;
+            }
+            f->selectionAnchor = idx;
+
             DWORD now = GetTickCount();
             POINT screen = local; ClientToScreen(hwnd, &screen);
             bool dbl = (idx == gLastClickItem) && (now - gLastClickTime <= 400) &&
@@ -1385,14 +1872,30 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             gLastClickTime = now; gLastClickPt = screen; gLastClickItem = idx;
             if (dbl) {
                 desk::launch(desk::utf8_to_wide(gCfg.groups[gi].items[idx].path));
-                f->dragIndex = -1; f->dragActive = false;
+                f->dragIndex = -1; f->dragActive = false; f->clickCollapse = false;
+                redraw(*f);
                 return 0;
             }
             f->dragIndex = idx;
             f->dragActive = false;
             f->dragStart = local;
+            f->dragItems = f->selected;
             SetCapture(hwnd);
+            redraw(*f);
+            return 0;
         }
+
+        // Empty content: start a rubber-band selection.
+        SetFocus(hwnd);
+        f->hoverIndex = -1;
+        f->marqueeAdd = ctrl || shift;
+        f->marqueeBase = f->marqueeAdd ? f->selected : std::vector<int>{};
+        if (!f->marqueeAdd) clear_selection(*f);
+        f->marqueeActive = true;
+        f->marqueeStart = f->marqueeEnd = local;
+        f->clickCollapse = false;
+        SetCapture(hwnd);
+        redraw(*f);
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -1417,41 +1920,35 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (f->resizing) {
-            // Use absolute cursor deltas: sliding the frame to stay on screen
-            // must not feed back into the resize calculation.
             POINT cur = local; ClientToScreen(hwnd, &cur);
-            int dx = cur.x - f->resizeStartScreen.x;
-            int dy = cur.y - f->resizeStartScreen.y;
-            int sw = (int)GetSystemMetrics(SM_CXSCREEN);
-            int sh = (int)GetSystemMetrics(SM_CYSCREEN);
-            int overhead = ui::content_top(tabCount) + ui::PAD_Y + ui::PAD_BOTTOM + ui::SHADOW;
-            int cols = std::clamp(f->startCols + (dx + ui::CELL_W / 2) / ui::CELL_W, 1, 10);
-            int rows = std::clamp(f->startRows + (dy + ui::CELL_H / 2) / ui::CELL_H, 1, 12);
-            int fw = ui::frame_width(cols);
-            int fh = ui::frame_height(rows, tabCount);
-            if (fw > sw) { cols = std::max(1, (sw - ui::PAD_X * 2 - ui::SHADOW) / ui::CELL_W); fw = ui::frame_width(cols); }
-            if (fh > sh) { rows = std::max(1, (sh - overhead) / ui::CELL_H); fh = ui::frame_height(rows, tabCount); }
-            // Keep the whole frame visible: slide it up/left instead of
-            // refusing to grow when it is anchored near a screen edge.
-            int nx = fr.x, ny = fr.y;
-            if (nx + fw > sw) nx = sw - fw;
-            if (ny + fh > sh) ny = sh - fh;
-            if (nx < 0) nx = 0;
-            if (ny < 0) ny = 0;
-            bool moved = (nx != fr.x || ny != fr.y);
-            fr.x = nx; fr.y = ny;
-            if (cols != fr.cols || rows != fr.rows || moved) {
-                fr.cols = cols; fr.rows = rows;
-                if (gi >= 0) auto_layout(gCfg.groups[gi], fr);
-                position_frame(*f);
-            }
+            apply_frame_resize(*f, cur.x - f->resizeStartScreen.x,
+                               cur.y - f->resizeStartScreen.y);
+            return 0;
+        }
+        if (f->marqueeActive) {
+            update_marquee_selection(*f, local);
+            redraw(*f);
             return 0;
         }
         if (f->dragIndex >= 0 && !f->dragActive &&
             (abs(local.x - f->dragStart.x) > 5 || abs(local.y - f->dragStart.y) > 5)) {
             f->dragActive = true;
-            if (gi >= 0 && f->dragIndex < (int)gCfg.groups[gi].items.size())
+            f->clickCollapse = false;
+            f->hoverIndex = -1;
+            if (f->dragItems.empty()) f->dragItems = { f->dragIndex };
+            if (f->dragItems.size() > 1) {
+                std::wstring label = std::to_wstring(f->dragItems.size()) + L" 个项目";
+                HICON icon = nullptr;
+                for (int di : f->dragItems) {
+                    if (di >= 0 && di < (int)gCfg.groups[gi].items.size()) {
+                        icon = desk::icon_for(desk::utf8_to_wide(gCfg.groups[gi].items[di].path));
+                        break;
+                    }
+                }
+                show_label_ghost(label, icon);
+            } else if (gi >= 0 && f->dragIndex < (int)gCfg.groups[gi].items.size()) {
                 show_ghost(desk::utf8_to_wide(gCfg.groups[gi].items[f->dragIndex].path));
+            }
         }
         if (f->dragActive) {
             POINT screen = local; ClientToScreen(hwnd, &screen);
@@ -1484,6 +1981,14 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONUP: {
         POINT local = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (f->marqueeActive) {
+            update_marquee_selection(*f, local);
+            f->marqueeActive = false;
+            f->marqueeBase.clear();
+            ReleaseCapture();
+            redraw(*f);
+            return 0;
+        }
         if (gTabDrag.pending && gTabDrag.fi == fi) {
             int t = gTabDrag.tab;
             gTabDrag = TabDragState{};
@@ -1491,6 +1996,7 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (t >= 0 && t < (int)fr.tabs.size()) {
                 fr.active = t;
                 f->scrollRow = 0;
+                clear_selection(*f);
                 fit_rows(fr);
                 save_config(gCfg);
                 position_frame(*f);
@@ -1516,24 +2022,32 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (f->resizing) {
             f->resizing = false;
+            f->resizeEdges = RE_NONE;
             fr.auto_rows = false;
             ReleaseCapture(); save_config(gCfg);
             return 0;
         }
         if (f->dragIndex >= 0 && gi >= 0) {
-            int idx = f->dragIndex;
-            std::wstring path;
-            if (idx < (int)gCfg.groups[gi].items.size())
-                path = desk::utf8_to_wide(gCfg.groups[gi].items[idx].path);
             bool dragged = f->dragActive;
+            std::vector<int> drag = f->dragItems;
+            if (drag.empty()) drag = { f->dragIndex };
+            std::sort(drag.begin(), drag.end());
+            drag.erase(std::unique(drag.begin(), drag.end()), drag.end());
+            std::vector<std::wstring> paths;
+            for (int i : drag)
+                if (i >= 0 && i < (int)gCfg.groups[gi].items.size())
+                    paths.push_back(desk::utf8_to_wide(gCfg.groups[gi].items[i].path));
+            bool collapse = f->clickCollapse;
+            int collapseIndex = f->clickCollapseIndex;
             f->dragIndex = -1; f->dragActive = false; f->hoverIndex = -1;
+            f->dragItems.clear(); f->clickCollapse = false; f->clickCollapseIndex = -1;
             ReleaseCapture();
             hide_ghost();
             set_drop_highlight({});
-            if (dragged && !path.empty()) {
+            if (dragged) {
+                if (paths.empty()) { redraw(*f); return 0; }
                 POINT screen = local; ClientToScreen(hwnd, &screen);
                 std::vector<int> targets = frames_at(screen);
-                // Find local coordinates relative to the first target.
                 auto local_in = [&](int tfi) {
                     Frame* tf = frame_by_index(tfi);
                     POINT p = screen;
@@ -1541,27 +2055,35 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return p;
                 };
                 if (targets.empty()) {
-                    // dropped on bare desktop -> remove from the frame
+                    // Dropped on bare desktop -> remove the whole selection.
+                    std::vector<std::string> utf8s;
+                    for (const auto& p : paths) utf8s.push_back(desk::wide_to_utf8(p));
                     gCfg.groups[gi].items.erase(std::remove_if(gCfg.groups[gi].items.begin(),
                         gCfg.groups[gi].items.end(), [&](const DeskItem& it) {
-                            return desk::utf8_to_wide(it.path) == path; }), gCfg.groups[gi].items.end());
+                            return std::find(utf8s.begin(), utf8s.end(), it.path) != utf8s.end();
+                        }), gCfg.groups[gi].items.end());
+                    clear_selection(*f);
                     save_config(gCfg);
                     for (auto& ff : gFrames) position_frame(ff);
                 } else if (targets.size() == 1) {
                     int tfi = targets[0];
                     gDrop = PendingDrop{};
-                    gDrop.active = true; gDrop.path = path; gDrop.srcFrame = fi;
+                    gDrop.active = true; gDrop.paths = paths; gDrop.srcFrame = fi;
                     gDrop.local = local_in(tfi);
                     finish_drop(tfi, gCfg.frames[tfi].active, gDrop.local);
                 } else {
                     gDrop = PendingDrop{};
-                    gDrop.active = true; gDrop.path = path; gDrop.srcFrame = fi;
+                    gDrop.active = true; gDrop.paths = paths; gDrop.srcFrame = fi;
                     gDrop.local = local_in(targets[0]);
                     gDrop.pickPt = screen;
                     PostMessageW(gMain, WM_PICK_DROP, 0, 0);
                 }
                 redraw_all();
                 return 0;
+            }
+            if (collapse && collapseIndex >= 0) {
+                f->selected = { collapseIndex };
+                f->selectionAnchor = collapseIndex;
             }
             redraw(*f);
             return 0;
@@ -1576,8 +2098,26 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (t >= 0) { show_tab_menu(hwnd, fi, t, pt); return 0; }
         }
         int idx = fr.collapsed ? -1 : tile_at(*f, local);
-        if (idx >= 0) show_item_menu(hwnd, fi, idx, pt);
-        else show_group_menu(hwnd, fi, pt);
+        if (idx >= 0) {
+            normalize_selection(*f);
+            if (!selection_has(f->selected, idx)) {
+                f->selected = { idx };
+                f->selectionAnchor = idx;
+            } else {
+                f->selectionAnchor = idx;
+            }
+            redraw(*f);
+            show_item_menu(hwnd, fi, idx, pt);
+        } else {
+            // Right-clicking empty content is the desktop background menu; like
+            // Explorer, it drops the current selection first. The title area
+            // keeps the selection so it can act as the frame's own menu.
+            if (!fr.collapsed && local.y >= ui::content_top(tabCount) && !f->selected.empty()) {
+                clear_selection(*f);
+                redraw(*f);
+            }
+            show_group_menu(hwnd, fi, pt);
+        }
         return 0;
     }
     case WM_DROPFILES: {
@@ -1594,11 +2134,47 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         position_frame(*f);
         return 0;
     }
+    case WM_KEYDOWN: {
+        if (fr.collapsed) return 0;
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (wp == VK_ESCAPE) {
+            if (f->marqueeActive) {
+                f->marqueeActive = false;
+                f->marqueeBase.clear();
+                ReleaseCapture();
+            }
+            clear_selection(*f);
+            redraw(*f);
+            return 0;
+        }
+        if (wp == 'A' && ctrl) {
+            select_all_visible(*f);
+            redraw(*f);
+            return 0;
+        }
+        return 0;
+    }
     case WM_CAPTURECHANGED:
         if (gTabDrag.active || gTabDrag.pending) {
             gTabDrag = TabDragState{};
             hide_ghost();
             set_drop_highlight({});
+        }
+        if (f->marqueeActive) {
+            f->marqueeActive = false;
+            f->marqueeBase.clear();
+            redraw(*f);
+        }
+        if (f->resizing) {
+            f->resizing = false;
+            f->resizeEdges = RE_NONE;
+        }
+        if (f->dragIndex >= 0 || f->dragActive) {
+            f->dragIndex = -1; f->dragActive = false; f->hoverIndex = -1;
+            f->dragItems.clear(); f->clickCollapse = false; f->clickCollapseIndex = -1;
+            hide_ghost();
+            set_drop_highlight({});
+            redraw(*f);
         }
         break;
     case WM_ERASEBKGND: return 1;
@@ -1872,9 +2448,9 @@ static LRESULT CALLBACK MouseHookProc(int code, WPARAM wp, LPARAM lp) {
         MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lp;
         DWORD now = GetTickCount();
         POINT pt = ms->pt;
-        bool dbl = (now - gLastClickTime <= 350) &&
-                   abs(pt.x - gLastClickPt.x) <= 12 && abs(pt.y - gLastClickPt.y) <= 12;
-        gLastClickTime = now; gLastClickPt = pt;
+        bool dbl = (now - gHookClickTime <= 350) &&
+                   abs(pt.x - gHookClickPt.x) <= 12 && abs(pt.y - gHookClickPt.y) <= 12;
+        gHookClickTime = now; gHookClickPt = pt;
         if (dbl && gMain && desk::is_empty_desktop_point(pt))
             PostMessageW(gMain, WM_CHECK_DBL, (WPARAM)pt.x, (LPARAM)pt.y);
     }

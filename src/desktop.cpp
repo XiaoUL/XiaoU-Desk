@@ -1,6 +1,9 @@
 #include "desktop.hpp"
 #include <shlobj.h>
+#include <shobjidl.h>
+#include <shlguid.h>
 #include <algorithm>
+#include <cwchar>
 #include <map>
 
 namespace desk {
@@ -295,7 +298,56 @@ bool launch(const std::wstring& path) {
 }
 
 void reveal(const std::wstring& path) {
-    std::wstring arg = L"/select,\"" + path + L"\"";
+    // Normalize forward slashes / doubled separators left by older configs.
+    std::wstring normPath = path;
+    {
+        std::wstring buf(32768, L'\0');
+        DWORD n = GetFullPathNameW(path.c_str(), (DWORD)buf.size(), buf.data(), nullptr);
+        if (n > 0 && n < buf.size()) {
+            buf.resize(n);
+            normPath = std::move(buf);
+        }
+    }
+    // Prefer the shell API over "explorer.exe /select": it is the same path
+    // Explorer uses and handles long paths / unusual characters reliably.
+    PIDLIST_ABSOLUTE full = nullptr;
+    SFGAOF attrs = 0;
+    if (SUCCEEDED(SHParseDisplayName(normPath.c_str(), nullptr, &full, 0, &attrs)) && full) {
+        PIDLIST_ABSOLUTE folder = ILClone(full);
+        if (folder) {
+            ILRemoveLastID(folder);
+            PCUITEMID_CHILD child = ILFindLastID(full);
+            HRESULT hr = SHOpenFolderAndSelectItems(folder, 1, &child, 0);
+            ILFree(folder);
+            if (SUCCEEDED(hr)) {
+                ILFree(full);
+                return;
+            }
+        }
+        ILFree(full);
+    }
+    // Some shell configurations reject SHOpenFolderAndSelectItems (for
+    // example, access denied) even though Explorer itself can still open the
+    // parent directory. Open the folder as a reliable fallback.
+    size_t slash = normPath.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        std::wstring parent = normPath.substr(0, slash);
+        if (!parent.empty()) {
+            std::wstring cmd = L"\"C:\\Windows\\explorer.exe\" \"" + parent + L"\"";
+            std::wstring mutableCmd = cmd;
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, 0,
+                               nullptr, nullptr, &si, &pi)) {
+                if (pi.hThread) CloseHandle(pi.hThread);
+                if (pi.hProcess) CloseHandle(pi.hProcess);
+                return;
+            }
+        }
+    }
+    // Last resort: ask Explorer to reveal and select the item.
+    std::wstring arg = L"/select,\"" + normPath + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
@@ -382,6 +434,16 @@ void ShellMenu::invoke(HWND owner, UINT id) {
     c->InvokeCommand((CMINVOKECOMMANDINFO*)&ci);
 }
 
+bool ShellMenu::verb_is(UINT id, const wchar_t* verb) const {
+    IContextMenu* c = (IContextMenu*)cm;
+    if (!c || !verb || id < base || id >= base + 1000) return false;
+    wchar_t buf[128]{};
+    if (FAILED(c->GetCommandString(id - base, GCS_VERBW, nullptr,
+                                   (LPSTR)buf, 127)))
+        return false;
+    return _wcsicmp(buf, verb) == 0;
+}
+
 bool build_shell_menu(HMENU menu, const std::wstring& path, UINT base, ShellMenu& out) {
     out = ShellMenu{};
     out.base = base;
@@ -413,6 +475,51 @@ bool build_shell_menu(HMENU menu, const std::wstring& path, UINT base, ShellMenu
     out.folder = folder;
     out.child = (void*)child;
     out.full = full;
+    return true;
+}
+
+bool build_shell_menu(HMENU menu, const std::vector<std::wstring>& paths, UINT base, ShellMenu& out) {
+    if (paths.empty()) return false;
+    if (paths.size() == 1) return build_shell_menu(menu, paths[0], base, out);
+
+    out = ShellMenu{};
+    out.base = base;
+    std::vector<PIDLIST_ABSOLUTE> pidls;
+    pidls.reserve(paths.size());
+    for (const auto& p : paths) {
+        PIDLIST_ABSOLUTE full = nullptr;
+        SFGAOF attrs = 0;
+        if (SUCCEEDED(SHParseDisplayName(p.c_str(), nullptr, &full, 0, &attrs)) && full)
+            pidls.push_back(full);
+    }
+    if (pidls.empty()) return false;
+
+    IShellItemArray* items = nullptr;
+    HRESULT hr = SHCreateShellItemArrayFromIDLists((UINT)pidls.size(),
+        (PCIDLIST_ABSOLUTE_ARRAY)pidls.data(), &items);
+    IContextMenu* cm = nullptr;
+    if (SUCCEEDED(hr) && items)
+        hr = items->BindToHandler(nullptr, BHID_SFUIObject, IID_IContextMenu, (void**)&cm);
+    if (FAILED(hr) || !cm) {
+        if (cm) cm->Release();
+        if (items) items->Release();
+        for (auto p : pidls) ILFree(p);
+        return false;
+    }
+
+    hr = cm->QueryContextMenu(menu, 0, base, base + 1000, CMF_NORMAL | CMF_EXPLORE);
+    if (FAILED(hr)) {
+        cm->Release();
+        items->Release();
+        for (auto p : pidls) ILFree(p);
+        return false;
+    }
+    IContextMenu3* c3 = nullptr;
+    if (SUCCEEDED(cm->QueryInterface(IID_IContextMenu3, (void**)&c3)) && c3) out.cm3 = c3;
+    else out.cm3 = cm;
+    out.cm = cm;
+    if (items) items->Release();
+    for (auto p : pidls) ILFree(p);
     return true;
 }
 

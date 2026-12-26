@@ -190,7 +190,8 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
                 const std::vector<Tile>& tiles,
                 int hoverIndex, int dragIndex, bool dropActive,
                 int tabBtnHover, float pulse, int landTile, float landP,
-                int scrollTop, int totalRows, int visibleRows) {
+                int scrollTop, int totalRows, int visibleRows,
+                const std::vector<int>& selectedTiles, const RECT* marquee) {
     using namespace Gdiplus;
     const Theme t = theme_for(themeIndex, customColor, useCustom);
     const int bw = w - SHADOW;
@@ -333,6 +334,7 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
         if (r.bottom > bh) continue;
         bool hovered = ((int)i == hoverIndex);
         bool dragged = ((int)i == dragIndex);
+        bool selected = std::find(selectedTiles.begin(), selectedTiles.end(), (int)i) != selectedTiles.end();
         bool landing = ((int)i == landTile && landP < 0.999f);
         float lp = landing ? landP : 1.0f;
         if (landing) {
@@ -353,6 +355,27 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
                      dragged ? 1.4f : 1.0f);
             GraphicsPath hp; build_rounded(hp, r.left + S(3), r.top + S(2), CELL_W - S(6), CELL_H - S(6), S(10));
             g.DrawPath(&edge, &hp);
+        }
+
+        // Explorer-style selected state: tinted tile with an accent tick.
+        if (selected) {
+            SolidBrush sel(Color(66, (BYTE)((t.accent >> 16) & 0xFF),
+                                 (BYTE)((t.accent >> 8) & 0xFF), (BYTE)(t.accent & 0xFF)));
+            fill_rounded(g, r.left + S(3), r.top + S(2), CELL_W - S(6), CELL_H - S(6), S(10), sel);
+            Pen selEdge(c(t.accent, 225), 1.6f);
+            GraphicsPath sp; build_rounded(sp, r.left + S(3), r.top + S(2), CELL_W - S(6), CELL_H - S(6), S(10));
+            g.DrawPath(&selEdge, &sp);
+            int bs = std::max(S(15), S(17));
+            int bx = r.right - S(5) - bs;
+            int by = r.top + S(5);
+            SolidBrush badge(c(t.accent, 255));
+            g.FillEllipse(&badge, (REAL)bx, (REAL)by, (REAL)bs, (REAL)bs);
+            Pen tick(Color(255, 255, 255, 255), std::max(1.4f, SR(1.6f)));
+            REAL x0 = (REAL)bx + bs * 0.27f, y0 = (REAL)by + bs * 0.54f;
+            REAL x1 = (REAL)bx + bs * 0.43f, y1 = (REAL)by + bs * 0.70f;
+            REAL x2 = (REAL)bx + bs * 0.75f, y2 = (REAL)by + bs * 0.34f;
+            g.DrawLine(&tick, x0, y0, x1, y1);
+            g.DrawLine(&tick, x1, y1, x2, y2);
         }
 
         if (tile.icon) {
@@ -394,6 +417,30 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
                 g.DrawString(l2.c_str(), (int)l2.size(), &labelFont,
                     RectF(line2.X + 0.6f, line2.Y + 0.8f, line2.Width, line2.Height), &sf, &shadowBrush);
             g.DrawString(l2.c_str(), (int)l2.size(), &labelFont, line2, &sf, useBrush);
+        }
+    }
+
+    // Rubber-band selection (drag on empty space).
+    if (marquee) {
+        int left = std::min(marquee->left, marquee->right);
+        int right = std::max(marquee->left, marquee->right);
+        int top = std::min(marquee->top, marquee->bottom);
+        int bottom = std::max(marquee->top, marquee->bottom);
+        top = std::max(top, content_top(tabCount));
+        bottom = std::min(bottom, bh);
+        left = std::max(left, 0);
+        right = std::min(right, bw);
+        if (right > left && bottom > top) {
+            GraphicsPath bodyClip; build_rounded(bodyClip, 0, 0, bw, bh, RADIUS);
+            g.SetClip(&bodyClip);
+            g.SetClip(RectF(0.0f, (REAL)content_top(tabCount), (REAL)bw,
+                            (REAL)(bh - content_top(tabCount))), CombineModeIntersect);
+            SolidBrush fill(Color(48, (BYTE)((t.accent >> 16) & 0xFF),
+                                  (BYTE)((t.accent >> 8) & 0xFF), (BYTE)(t.accent & 0xFF)));
+            g.FillRectangle(&fill, left, top, right - left, bottom - top);
+            Pen border(c(t.accent, 235), 1.2f);
+            g.DrawRectangle(&border, left, top, right - left, bottom - top);
+            g.ResetClip();
         }
     }
 

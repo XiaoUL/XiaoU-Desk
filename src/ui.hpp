@@ -93,7 +93,9 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
                int hoverIndex, int dragIndex, bool dropActive,
                int tabBtnHover, float pulse = 0.0f,
                int landTile = -1, float landP = 1.0f,
-               int scrollTop = 0, int totalRows = 0, int visibleRows = 0);
+               int scrollTop = 0, int totalRows = 0, int visibleRows = 0,
+               const std::vector<int>& selectedTiles = {},
+               const RECT* marquee = nullptr);
 
 // Drag ghost (small translucent window following the cursor).
 void draw_ghost(HDC hdc, int w, int h, HICON icon, const std::wstring& label,
