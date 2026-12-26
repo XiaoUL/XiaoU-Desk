@@ -18,6 +18,8 @@ std::string wide_to_utf8(const std::wstring& s);
 // Real files and folders on the desktop (user + public), sorted by name.
 // Hidden/system shell entries and desktop.ini are skipped.
 std::vector<std::wstring> enum_desktop_files();
+// Same enumeration for one specific desktop root (used for custom libraries).
+std::vector<std::wstring> enum_desktop_files_in(const std::wstring& dir);
 
 // Short display label for a path (extension stripped).
 std::wstring display_name(const std::wstring& path);

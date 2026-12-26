@@ -280,15 +280,21 @@ static void apply_group_profile(AppConfig& cfg, const std::vector<DeskGroup>& pr
     if (profile.empty()) return;
 
     std::map<std::wstring, std::wstring> unique;
+    std::map<std::wstring, std::string> origins;
     auto add_path = [&](const std::wstring& raw) {
         if (raw.empty()) return;
         std::wstring p = normalize_path(raw);
         if (p.empty()) return;
         unique.emplace(lower_wide(p), p);
     };
-    for (const auto& g : cfg.groups)
-        for (const auto& it : g.items)
-            add_path(desk::utf8_to_wide(it.path));
+    for (const auto& g : cfg.groups) {
+        for (const auto& it : g.items) {
+            std::wstring p = normalize_path(desk::utf8_to_wide(it.path));
+            add_path(p);
+            if (!it.origin.empty() && !p.empty())
+                origins.emplace(lower_wide(p), it.origin);
+        }
+    }
     for (const auto& p : desk::enum_desktop_files()) add_path(p);
 
     std::vector<std::wstring> paths;
@@ -354,6 +360,8 @@ static void apply_group_profile(AppConfig& cfg, const std::vector<DeskGroup>& pr
         if (g < 0 || g >= (int)cfg.groups.size()) g = 0;
         DeskItem di;
         di.path = desk::wide_to_utf8(p);
+        auto oi = origins.find(lower_wide(p));
+        if (oi != origins.end()) di.origin = oi->second;
         cfg.groups[g].items.push_back(std::move(di));
     }
     for (auto& fr : cfg.frames)
@@ -388,6 +396,7 @@ static void parse_items(const Json& j, std::vector<DeskItem>& out) {
         DeskItem di;
         if (it.type == Json::Object) {
             di.path = it.at("path").as_string();
+            di.origin = it.at("origin").as_string();
             di.col = it.at("col").as_int(-1);
             di.row = it.at("row").as_int(-1);
         } else {
@@ -447,6 +456,7 @@ AppConfig load_config() {
         cfg.settings.desktop_only = st.at("desktop_only").as_bool(true);
         cfg.settings.snap_enabled = st.at("snap_enabled").as_bool(true);
         cfg.settings.animations = st.at("animations").as_bool(true);
+        cfg.settings.auto_ingest_desktop = st.at("auto_ingest_desktop").as_bool(true);
 
         Json ai = root.at("ai");
         cfg.ai.enabled = ai.at("enabled").as_bool(false);
@@ -521,7 +531,8 @@ void save_config(const AppConfig& cfg) {
        << ", \"frame_scale\": " << cfg.settings.frame_scale
        << ", \"desktop_only\": " << (cfg.settings.desktop_only ? "true" : "false")
        << ", \"snap_enabled\": " << (cfg.settings.snap_enabled ? "true" : "false")
-       << ", \"animations\": " << (cfg.settings.animations ? "true" : "false") << "},\n";
+       << ", \"animations\": " << (cfg.settings.animations ? "true" : "false")
+       << ", \"auto_ingest_desktop\": " << (cfg.settings.auto_ingest_desktop ? "true" : "false") << "},\n";
     ss << "  \"ai\": {\"enabled\": " << (cfg.ai.enabled ? "true" : "false")
        << ", \"endpoint\": " << json_escape(cfg.ai.endpoint)
        << ", \"model\": " << json_escape(cfg.ai.model)
@@ -544,8 +555,10 @@ void save_config(const AppConfig& cfg) {
         ss << "], \"folders\": " << (g.folders ? "true" : "false") << ", \"items\": [";
         for (size_t ii = 0; ii < g.items.size(); ++ii) {
             if (ii) ss << ", ";
-            ss << "{\"path\": " << json_escape(g.items[ii].path)
-               << ", \"col\": " << g.items[ii].col
+            ss << "{\"path\": " << json_escape(g.items[ii].path);
+            if (!g.items[ii].origin.empty())
+                ss << ", \"origin\": " << json_escape(g.items[ii].origin);
+            ss << ", \"col\": " << g.items[ii].col
                << ", \"row\": " << g.items[ii].row << "}";
         }
         ss << "]}";
@@ -699,6 +712,266 @@ bool import_rules_file(const std::wstring& path, AppConfig& cfg, std::string& er
 bool apply_default_profile(AppConfig& cfg) {
     apply_group_profile(cfg, default_config().groups);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Managed library for real desktop files. This is deliberately outside the
+// install directory so an update or uninstall can never delete user files.
+std::wstring library_dir() {
+    wchar_t exe[32768]{};
+    GetModuleFileNameW(nullptr, exe, 32768);
+    std::wstring dir = exe;
+    size_t k = dir.find_last_of(L"\\/");
+    if (k != std::wstring::npos) dir.resize(k);
+    if (GetFileAttributesW((dir + L"\\portable.txt").c_str()) != INVALID_FILE_ATTRIBUTES)
+        return s_config_dir() + L"\\Library";
+
+    wchar_t local[32768]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr,
+                                   SHGFP_TYPE_CURRENT, local)))
+        return std::wstring(local) + L"\\DesktopButler-Native\\Library";
+    return s_config_dir() + L"\\Library";
+}
+
+static std::wstring normalize_root(std::wstring p) {
+    p = normalize_path(p);
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    return p;
+}
+
+static std::wstring special_folder(int csidl) {
+    wchar_t buf[32768]{};
+    if (FAILED(SHGetFolderPathW(nullptr, csidl, nullptr, SHGFP_TYPE_CURRENT, buf))) return L"";
+    return normalize_root(buf);
+}
+
+static std::wstring path_parent(const std::wstring& p) {
+    size_t k = p.find_last_of(L"\\/");
+    return k == std::wstring::npos ? L"" : p.substr(0, k);
+}
+
+static std::wstring path_name(const std::wstring& p) {
+    size_t k = p.find_last_of(L"\\/");
+    return k == std::wstring::npos ? p : p.substr(k + 1);
+}
+
+static bool same_path_ci(const std::wstring& a, const std::wstring& b) {
+    return lower_wide(normalize_root(a)) == lower_wide(normalize_root(b));
+}
+
+static int desktop_source_kind(const std::wstring& path,
+                               const std::wstring& userRoot,
+                               const std::wstring& publicRoot) {
+    std::wstring parent = path_parent(normalize_path(path));
+    if (!userRoot.empty() && same_path_ci(parent, userRoot)) return 1;
+    if (!publicRoot.empty() && same_path_ci(parent, publicRoot)) return 2;
+    return 0;
+}
+
+static std::wstring unique_destination(const std::wstring& dest, bool isDir) {
+    if (GetFileAttributesW(dest.c_str()) == INVALID_FILE_ATTRIBUTES) return dest;
+    std::wstring folder = path_parent(dest);
+    std::wstring name = path_name(dest);
+    std::wstring base = name, ext;
+    if (!isDir) {
+        size_t dot = name.rfind(L'.');
+        if (dot != std::wstring::npos && dot > 0) {
+            base = name.substr(0, dot);
+            ext = name.substr(dot);
+        }
+    }
+    for (int n = 2; n < 10000; ++n) {
+        std::wstring cand = folder + L"\\" + base + L" (" + std::to_wstring(n) + L")" + ext;
+        if (GetFileAttributesW(cand.c_str()) == INVALID_FILE_ATTRIBUTES) return cand;
+    }
+    return L"";
+}
+
+static bool move_path(const std::wstring& src, const std::wstring& dest) {
+    if (MoveFileExW(src.c_str(), dest.c_str(),
+                    MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)) return true;
+    // Same-volume moves are the common case. If desktop and library live on
+    // different volumes (redirected Desktop), let the shell perform the copy.
+    if (GetLastError() != ERROR_NOT_SAME_DEVICE) return false;
+    std::wstring from = src;
+    from.push_back(L'\0');
+    from.push_back(L'\0');
+    std::wstring to = dest;
+    to.push_back(L'\0');
+    to.push_back(L'\0');
+    SHFILEOPSTRUCTW fo{};
+    fo.wFunc = FO_MOVE;
+    fo.pFrom = from.c_str();
+    fo.pTo = to.c_str();
+    fo.fFlags = FOF_NO_UI | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    return SHFileOperationW(&fo) == 0 && !fo.fAnyOperationsAborted;
+}
+
+void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
+                                   const std::wstring& userDesktop,
+                                   const std::wstring& publicDesktop,
+                                   const std::wstring& libraryRoot) {
+    result = DesktopMoveResult{};
+    const std::wstring userRoot = normalize_root(userDesktop.empty() ? special_folder(CSIDL_DESKTOP) : userDesktop);
+    const std::wstring publicRoot = normalize_root(publicDesktop.empty() ? special_folder(CSIDL_COMMON_DESKTOPDIRECTORY) : publicDesktop);
+    const std::wstring lib = normalize_root(libraryRoot.empty() ? library_dir() : libraryRoot);
+    if (userRoot.empty() && publicRoot.empty()) return;
+
+    // Phase 1: move desktop paths that already exist in the frames.
+    std::map<std::wstring, std::vector<DeskItem*>> byPath;
+    for (auto& g : cfg.groups) {
+        for (auto& it : g.items) {
+            if (it.path.empty()) continue;
+            std::wstring p = normalize_path(desk::utf8_to_wide(it.path));
+            if (!p.empty()) byPath[lower_wide(p)].push_back(&it);
+        }
+    }
+
+    bool changed = false;
+    for (auto& kv : byPath) {
+        DeskItem* first = kv.second.empty() ? nullptr : kv.second.front();
+        if (!first) continue;
+        std::wstring src = normalize_path(desk::utf8_to_wide(first->path));
+        int kind = desktop_source_kind(src, userRoot, publicRoot);
+        if (!kind) continue;
+        DWORD attr = GetFileAttributesW(src.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) continue;
+        bool isDir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        std::wstring destDir = lib + (kind == 2 ? L"\\Public" : L"\\User");
+        SHCreateDirectoryExW(nullptr, destDir.c_str(), nullptr);
+        std::wstring dest = unique_destination(destDir + L"\\" + path_name(src), isDir);
+        if (dest.empty() || !move_path(src, dest)) {
+            ++result.failed;
+            result.failedPaths.push_back(src);
+            continue;
+        }
+        for (DeskItem* it : kv.second) {
+            if (it->origin.empty()) it->origin = desk::wide_to_utf8(src);
+            it->path = desk::wide_to_utf8(dest);
+        }
+        ++result.moved;
+        changed = true;
+    }
+
+    // Phase 2: any desktop entries that were never seen before become new
+    // frame items as well, so "all desktop items are in the app" stays true.
+    std::vector<std::wstring> entries;
+    if (!userRoot.empty()) {
+        auto v = desk::enum_desktop_files_in(userRoot);
+        entries.insert(entries.end(), v.begin(), v.end());
+    }
+    if (!publicRoot.empty()) {
+        auto v = desk::enum_desktop_files_in(publicRoot);
+        entries.insert(entries.end(), v.begin(), v.end());
+    }
+    std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
+        std::wstring da = lower_wide(desk::display_name(a));
+        std::wstring db = lower_wide(desk::display_name(b));
+        return da != db ? da < db : lower_wide(a) < lower_wide(b);
+    });
+
+    std::set<std::wstring> known;
+    for (const auto& g : cfg.groups)
+        for (const auto& it : g.items) {
+            if (it.path.empty()) continue;
+            std::wstring p = normalize_path(desk::utf8_to_wide(it.path));
+            if (!p.empty()) known.insert(lower_wide(p));
+        }
+
+    for (const auto& entry : entries) {
+        std::wstring src = normalize_path(entry);
+        std::wstring key = lower_wide(src);
+        if (known.count(key)) continue;
+        int kind = desktop_source_kind(src, userRoot, publicRoot);
+        if (!kind) continue;
+        DWORD attr = GetFileAttributesW(src.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) continue;
+        bool isDir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        std::wstring destDir = lib + (kind == 2 ? L"\\Public" : L"\\User");
+        SHCreateDirectoryExW(nullptr, destDir.c_str(), nullptr);
+        std::wstring dest = unique_destination(destDir + L"\\" + path_name(src), isDir);
+        bool moved = !dest.empty() && move_path(src, dest);
+        DeskItem di;
+        if (moved) {
+            di.path = desk::wide_to_utf8(dest);
+            di.origin = desk::wide_to_utf8(src);
+            known.insert(lower_wide(dest));
+        } else {
+            di.path = desk::wide_to_utf8(src);
+            ++result.failed;
+            result.failedPaths.push_back(src);
+        }
+        known.insert(key);
+        int g = classify_path(desk::utf8_to_wide(di.path), cfg);
+        if (g < 0 || g >= (int)cfg.groups.size()) g = fallback_group_index(cfg);
+        if (g < 0 || g >= (int)cfg.groups.size()) g = 0;
+        if (cfg.groups.empty()) continue;
+        cfg.groups[g].items.push_back(std::move(di));
+        ++result.added;
+        if (moved) ++result.moved;
+        changed = true;
+    }
+
+    if (changed) {
+        save_config(cfg);
+        if (!userRoot.empty()) SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, userRoot.c_str(), nullptr);
+        if (!publicRoot.empty()) SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, publicRoot.c_str(), nullptr);
+    }
+}
+
+void restore_library_items(AppConfig& cfg, DesktopRestoreResult& result,
+                           const std::wstring& userDesktop,
+                           const std::wstring& publicDesktop,
+                           const std::wstring& libraryRoot) {
+    (void)publicDesktop;
+    (void)libraryRoot;
+    result = DesktopRestoreResult{};
+    const std::wstring userRoot = normalize_root(userDesktop.empty() ? special_folder(CSIDL_DESKTOP) : userDesktop);
+    bool changed = false;
+
+    for (auto& g : cfg.groups) {
+        for (size_t i = 0; i < g.items.size();) {
+            DeskItem& it = g.items[i];
+            if (it.origin.empty()) { ++i; continue; }
+            std::wstring src = normalize_path(desk::utf8_to_wide(it.path));
+            if (src.empty() || GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                ++result.failed;
+                result.failedPaths.push_back(src);
+                ++i;
+                continue;
+            }
+            DWORD attr = GetFileAttributesW(src.c_str());
+            bool isDir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            std::wstring target = normalize_path(desk::utf8_to_wide(it.origin));
+            std::wstring parent = path_parent(target);
+            if (target.empty() || parent.empty() ||
+                GetFileAttributesW(parent.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                if (userRoot.empty()) {
+                    ++result.failed;
+                    result.failedPaths.push_back(src);
+                    ++i;
+                    continue;
+                }
+                target = userRoot + L"\\" + path_name(target.empty() ? src : target);
+            }
+            target = unique_destination(target, isDir);
+            if (target.empty() || !move_path(src, target)) {
+                ++result.failed;
+                result.failedPaths.push_back(src);
+                ++i;
+                continue;
+            }
+            g.items.erase(g.items.begin() + i);
+            ++result.restored;
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        cfg.settings.auto_ingest_desktop = false;
+        save_config(cfg);
+        if (!userRoot.empty()) SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, userRoot.c_str(), nullptr);
+    }
 }
 
 // ---------------------------------------------------------------------------

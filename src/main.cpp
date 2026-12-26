@@ -6,11 +6,13 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cmath>
 #include <cwchar>
+#include <map>
 #include <queue>
 #include <string>
 #include <vector>
@@ -51,6 +53,9 @@ static const wchar_t* CLASS_GUIDE = L"DesktopButlerNativeGuide";
 #define IDM_NEW_FRAME      1012
 #define IDM_DETACH_TAB     1013
 #define IDM_RENAME_GROUP   1014
+#define IDM_INGEST_DESKTOP 1015
+#define IDM_OPEN_LIBRARY   1016
+#define IDM_RESTORE_DESKTOP 1017
 #define IDM_TAB_MOVE_BASE  2200   // move a tab into another frame
 #define IDM_MOVE_BASE       1600   // move selected item to group i (menu)
 #define IDM_THEME_BASE     1800
@@ -195,6 +200,7 @@ struct DragSnapState {
 };
 static HWND gGuide = nullptr;
 static bool gAnimTimer = false;
+static DesktopMoveResult gStartupMove;
 static GhostAnim gGhostAnim;
 static GuideState gGuideSt;
 static SnapResult gLastSnap;
@@ -1209,7 +1215,7 @@ static void show_item_menu(HWND hwnd, int fi, int itemIndex, POINT pt) {
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)moveMenu,
                 paths.size() > 1 ? L"分配所选到分组" : L"分配到分组");
     AppendMenuW(menu, MF_STRING, IDM_REMOVE_ITEM,
-                paths.size() > 1 ? L"从收纳框移出所选" : L"从收纳框移出");
+                paths.size() > 1 ? L"从框里移除所选（文件保留在收纳库）" : L"从框里移除（文件保留在收纳库）");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置…");
 
@@ -1336,6 +1342,9 @@ static void show_tab_menu(HWND hwnd, int fi, int tab, POINT pt) {
 }
 
 static void handle_menu_command(int id);
+static void ingest_desktop_now();
+static void restore_desktop_now();
+static void open_library_dir();
 
 static bool is_path_in(const std::vector<DeskItem>& items, const std::string& path) {
     for (const auto& it : items) if (it.path == path) return true;
@@ -1627,6 +1636,15 @@ static void handle_menu_command(int id) {
     case IDM_NEW_FRAME:
         new_frame();
         break;
+    case IDM_INGEST_DESKTOP:
+        ingest_desktop_now();
+        break;
+    case IDM_OPEN_LIBRARY:
+        open_library_dir();
+        break;
+    case IDM_RESTORE_DESKTOP:
+        restore_desktop_now();
+        break;
     case IDM_DETACH_TAB:
         detach_tab(gMenuFrame, gMenuTab);
         break;
@@ -1661,6 +1679,12 @@ static void show_tray_menu() {
     gMenuTab = -1;
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置…");
+    HMENU deskMenu = CreatePopupMenu();
+    AppendMenuW(deskMenu, MF_STRING, IDM_INGEST_DESKTOP, L"收纳桌面项目到软件");
+    AppendMenuW(deskMenu, MF_STRING, IDM_OPEN_LIBRARY, L"打开收纳库");
+    AppendMenuW(deskMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(deskMenu, MF_STRING, IDM_RESTORE_DESKTOP, L"还原到桌面…");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)deskMenu, L"桌面项目");
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"— 收纳框 —");
     for (size_t i = 0; i < gCfg.frames.size(); ++i) {
         wchar_t buf[160];
@@ -2384,8 +2408,12 @@ static void toggle_pure_mode() {
 static void classify_all() {
     // Collect every item from every group plus unassigned desktop files.
     std::vector<std::wstring> all;
+    std::map<std::string, std::string> origins;
     for (auto& g : gCfg.groups) {
-        for (const auto& it : g.items) all.push_back(desk::utf8_to_wide(it.path));
+        for (const auto& it : g.items) {
+            all.push_back(desk::utf8_to_wide(it.path));
+            if (!it.origin.empty()) origins[it.path] = it.origin;
+        }
         g.items.clear();
     }
     for (const auto& p : desk::enum_desktop_files()) {
@@ -2420,6 +2448,8 @@ static void classify_all() {
         int gi = picks[i];
         if (gi < 0 || gi >= (int)gCfg.groups.size()) gi = 0;
         DeskItem di; di.path = desk::wide_to_utf8(all[i]);
+        auto oi = origins.find(di.path);
+        if (oi != origins.end()) di.origin = oi->second;
         gCfg.groups[gi].items.push_back(di);
     }
     for (auto& fr : gCfg.frames)
@@ -2429,6 +2459,73 @@ static void classify_all() {
     save_config(gCfg);
     for (auto& fr : gCfg.frames) fit_rows(fr);
     for (auto& f : gFrames) position_frame(f);
+}
+
+static void append_failed_paths(std::wstring& msg, const std::vector<std::wstring>& paths) {
+    for (size_t i = 0; i < paths.size() && i < 6; ++i)
+        msg += L"\n  • " + desk::display_name(paths[i]);
+    if (paths.size() > 6) msg += L"\n  …";
+}
+
+static void ingest_desktop_now() {
+    DesktopMoveResult res;
+    move_desktop_items_to_library(gCfg, res);
+    if (res.moved > 0 || res.added > 0) {
+        for (auto& fr : gCfg.frames)
+            for (int gi : fr.tabs)
+                if (gi >= 0 && gi < (int)gCfg.groups.size())
+                    auto_layout(gCfg.groups[gi], fr);
+        rebuild_frames();
+    }
+    std::wstring msg = L"已把 " + std::to_wstring(res.moved) + L" 个桌面项目移入收纳库";
+    if (res.added > 0) msg += L"（其中新发现 " + std::to_wstring(res.added) + L" 个）";
+    msg += L"。";
+    if (res.failed > 0) {
+        msg += L"\n\n有 " + std::to_wstring(res.failed) +
+               L" 个项目没有移动成功（可能正在使用或权限不足）：";
+        append_failed_paths(msg, res.failedPaths);
+        msg += L"\n\n关闭占用这些文件的程序后可以重试。";
+    } else if (res.moved == 0) {
+        msg = L"桌面上没有待收纳的项目。";
+    }
+    MessageBoxW(gMain, msg.c_str(), L"收纳桌面项目",
+                MB_OK | (res.failed > 0 ? MB_ICONWARNING : MB_ICONINFORMATION));
+}
+
+static void restore_desktop_now() {
+    int r = MessageBoxW(gMain,
+        L"将把收纳库里的桌面项目移回原来的桌面位置，并把它们从收纳框中移除。\n\n"
+        L"这个操作会同时关闭“启动时自动收纳桌面项目”。是否继续？",
+        L"还原到桌面", MB_YESNO | MB_ICONQUESTION);
+    if (r != IDYES) return;
+    DesktopRestoreResult res;
+    restore_library_items(gCfg, res);
+    if (res.restored > 0) {
+        for (auto& fr : gCfg.frames)
+            for (int gi : fr.tabs)
+                if (gi >= 0 && gi < (int)gCfg.groups.size())
+                    auto_layout(gCfg.groups[gi], fr);
+        rebuild_frames();
+    }
+    std::wstring msg;
+    if (res.restored > 0)
+        msg = L"已把 " + std::to_wstring(res.restored) + L" 个项目移回桌面。";
+    else
+        msg = L"收纳库里没有可还原的桌面项目。";
+    if (res.failed > 0) {
+        msg += L"\n\n有 " + std::to_wstring(res.failed) + L" 个项目还原失败：";
+        append_failed_paths(msg, res.failedPaths);
+    } else if (res.restored > 0) {
+        msg += L"\n\n“启动时自动收纳桌面项目”已关闭，可在设置 → 常规中重新打开。";
+    }
+    MessageBoxW(gMain, msg.c_str(), L"还原到桌面",
+                MB_OK | (res.failed > 0 ? MB_ICONWARNING : MB_ICONINFORMATION));
+}
+
+static void open_library_dir() {
+    std::wstring lib = library_dir();
+    SHCreateDirectoryExW(nullptr, lib.c_str(), nullptr);
+    ShellExecuteW(nullptr, L"open", lib.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 static void apply_settings_global() {
@@ -2629,6 +2726,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     gCfg = load_config();
     if (!gCfg.initialized || gCfg.frames.empty()) first_run_setup();
+    if (gCfg.settings.auto_ingest_desktop) {
+        move_desktop_items_to_library(gCfg, gStartupMove);
+    }
     ui::set_scale(gCfg.settings.frame_scale / 100.0f);
     ui::set_icon_size(gCfg.settings.icon_size);
     for (auto& fr : gCfg.frames)
@@ -2641,6 +2741,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     ShowWindow(gMain, SW_HIDE);
 
     rebuild_frames();
+    if (gStartupMove.failed > 0) {
+        std::wstring msg = L"有 " + std::to_wstring(gStartupMove.failed) +
+            L" 个桌面项目没能搬进收纳库（可能正在使用或权限不足），它们还在桌面。\n\n";
+        for (size_t i = 0; i < gStartupMove.failedPaths.size() && i < 6; ++i)
+            msg += L"  • " + desk::display_name(gStartupMove.failedPaths[i]) + L"\n";
+        if (gStartupMove.failedPaths.size() > 6) msg += L"  …\n";
+        msg += L"\n关闭占用这些文件的程序后，可在托盘菜单 “桌面项目 → 收纳桌面项目” 重试。";
+        MessageBoxW(gMain, msg.c_str(), L"部分桌面项目未移入收纳库",
+                    MB_OK | MB_ICONWARNING | MB_TOPMOST);
+    }
     SetTimer(gMain, IDT_ZORDER, 300, nullptr);
     gMouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, hInst, 0);
 

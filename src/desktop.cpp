@@ -148,31 +148,37 @@ std::string wide_to_utf8(const std::wstring& s) {
     return out;
 }
 
-std::vector<std::wstring> enum_desktop_files() {
-    std::vector<std::wstring> dirs;
-    wchar_t buf[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOP, nullptr, SHGFP_TYPE_CURRENT, buf)))
-        dirs.push_back(buf);
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, buf)))
-        dirs.push_back(buf);
-
+std::vector<std::wstring> enum_desktop_files_in(const std::wstring& dir) {
     std::vector<std::wstring> out;
-    for (const auto& dir : dirs) {
-        WIN32_FIND_DATAW fd{};
-        HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        do {
-            std::wstring name = fd.cFileName;
-            if (name == L"." || name == L"..") continue;
-            // Match what Explorer normally shows on the desktop: skip hidden /
-            // system entries, desktop.ini, temp Office lock files and Thumbs.db.
-            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
-            std::wstring lname = lower(name);
-            if (lname == L"desktop.ini" || lname == L"thumbs.db") continue;
-            if (lname.rfind(L"~$", 0) == 0) continue;
-            out.push_back(dir + L"\\" + name);
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
+    if (dir.empty()) return out;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        std::wstring name = fd.cFileName;
+        if (name == L"." || name == L"..") continue;
+        // Match what Explorer normally shows on the desktop: skip hidden /
+        // system entries, desktop.ini, temp Office lock files and Thumbs.db.
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+        std::wstring lname = lower(name);
+        if (lname == L"desktop.ini" || lname == L"thumbs.db") continue;
+        if (lname.rfind(L"~$", 0) == 0) continue;
+        out.push_back(dir + L"\\" + name);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
+std::vector<std::wstring> enum_desktop_files() {
+    std::vector<std::wstring> out;
+    wchar_t buf[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOP, nullptr, SHGFP_TYPE_CURRENT, buf))) {
+        auto v = enum_desktop_files_in(buf);
+        out.insert(out.end(), v.begin(), v.end());
+    }
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, buf))) {
+        auto v = enum_desktop_files_in(buf);
+        out.insert(out.end(), v.begin(), v.end());
     }
     std::sort(out.begin(), out.end(), [](const std::wstring& a, const std::wstring& b) {
         return lower(display_name(a)) < lower(display_name(b));

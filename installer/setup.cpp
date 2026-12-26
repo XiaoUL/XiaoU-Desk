@@ -32,7 +32,7 @@
 #define IDC_LAUNCH     1008
 
 static const wchar_t* APP_NAME  = L"XiaoU Desk";
-static const wchar_t* APP_VER   = L"1.2.6";
+static const wchar_t* APP_VER   = L"1.2.7";
 static const wchar_t* PUBLISHER = L"XiaoU Studio";
 static const wchar_t* UNINST_KEY =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XiaoU Desk";
@@ -417,7 +417,7 @@ static void do_uninstall_clean(const std::wstring& dir) {
     RemoveDirectoryW(dir.c_str());
 
     MessageBoxW(nullptr,
-        L"XiaoU Desk 已卸载。\n\n桌面布局配置保留在 %APPDATA%\\DesktopButler-Native\\，\n如需一并清除可手动删除该文件夹。",
+        L"XiaoU Desk 已卸载。\n\n桌面布局配置保留在 %APPDATA%\\DesktopButler-Native\\，\n收纳库文件保留在 %LOCALAPPDATA%\\DesktopButler-Native\\Library\\。\n如需一并清除可手动删除这两个文件夹。",
         L"卸载完成", MB_OK | MB_ICONINFORMATION);
 }
 
@@ -558,11 +558,18 @@ static void build_controls() {
     xui::style_edit(e);
     obtn(L"\u6d4f\u89c8\u2026", 438, 166, 74, 26, IDC_BROWSE);
 
-    xui::checkbox(gDlg, IDC_DESKTOP,   L"\u521b\u5efa\u684c\u9762\u5feb\u6377\u65b9\u5f0f", 28, 250, 230, 24);
+    // On upgrade the desktop shortcut may already have been moved into the
+    // organizer's library. Re-creating it would add a duplicate after the app
+    // ingests the desktop again, so don't offer it on upgrade.
+    xui::checkbox(gDlg, IDC_DESKTOP,
+                  gState == INSTALL_UPGRADE ? L"升级时不重复创建桌面快捷方式" : L"创建桌面快捷方式",
+                  28, 250, 230, 24);
     xui::checkbox(gDlg, IDC_STARTMENU, L"\u6dfb\u52a0\u5230\u5f00\u59cb\u83dc\u5355", 270, 250, 240, 24);
     xui::checkbox(gDlg, IDC_AUTOSTART,  L"\u5f00\u673a\u81ea\u52a8\u542f\u52a8", 28, 280, 230, 24);
-    xui::set_check(GetDlgItem(gDlg, IDC_DESKTOP), true);
+    xui::set_check(GetDlgItem(gDlg, IDC_DESKTOP), gState != INSTALL_UPGRADE);
     xui::set_check(GetDlgItem(gDlg, IDC_STARTMENU), true);
+    if (gState == INSTALL_UPGRADE)
+        EnableWindow(GetDlgItem(gDlg, IDC_DESKTOP), FALSE);
 
     obtn(L"\u7acb\u5373\u5b89\u88c5", 330, 336, 100, 32, IDC_INSTALL);
     obtn(L"\u53d6\u6d88", 440, 336, 72, 32, IDC_CANCEL);
@@ -753,7 +760,7 @@ static void paint_uninstall(HDC hdc) {
     SolidBrush white(Color(255, 255, 255, 255));
     SolidBrush pale(Color(220, 235, 245, 255));
     g.DrawString(L"卸载 XiaoU Desk", -1, &f1, PointF(90, 28), &white);
-    g.DrawString(L"v1.2.6  ·  by XiaoU Studio", -1, &f2, PointF(92, 58), &pale);
+    g.DrawString(L"v1.2.7  ·  by XiaoU Studio", -1, &f2, PointF(92, 58), &pale);
 
     SolidBrush card(Color(255, 255, 255, 255));
     GraphicsPath cp; rounded(cp, 28, 122, UW - 56, 116, 12);
@@ -764,10 +771,12 @@ static void paint_uninstall(HDC hdc) {
     SolidBrush txt(Color(255, 30, 41, 59));
     SolidBrush sub(Color(255, 108, 120, 138));
     g.DrawString(L"确定要卸载吗？", -1, &fh, PointF(46, 142), &txt);
-    g.DrawString(L"程序文件与快捷方式会被移除，桌面布局配置会保留。",
+    g.DrawString(L"程序文件与快捷方式会被移除，桌面布局配置和收纳库会保留。",
                  -1, &fb, PointF(46, 174), &sub);
     g.DrawString(L"配置目录：%APPDATA%\\DesktopButler-Native\\",
                  -1, &fb, PointF(46, 198), &sub);
+    g.DrawString(L"收纳库：%LOCALAPPDATA%\\DesktopButler-Native\\Library\\",
+                 -1, &fb, PointF(46, 222), &sub);
     Font f3(L"Microsoft YaHei UI", 9.0f, FontStyleRegular, UnitPixel);
     g.DrawString(L"MIT License  ·  免费开源  ·  感谢使用", -1, &f3, PointF(30, 266), &sub);
 }

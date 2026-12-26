@@ -82,7 +82,8 @@ enum {
     IDC_AI_ENABLED = 2138, IDC_AI_ENDPOINT = 2139, IDC_AI_MODEL = 2140,
     IDC_AI_KEY = 2141, IDC_AI_TEST = 2142,
     IDC_SCALE_CB = 2143, IDC_DESKTOP_ONLY = 2144,
-    IDC_RULES_EXPORT = 2145, IDC_RULES_IMPORT = 2146, IDC_RULES_RESET = 2147
+    IDC_RULES_EXPORT = 2145, IDC_RULES_IMPORT = 2146, IDC_RULES_RESET = 2147,
+    IDC_AUTO_INGEST = 2148
 };
 const UINT_PTR IDT_HOVER = 78;   // polls the cursor so hover never flickers
 const UINT_PTR IDT_ANIM = 79;    // 16 ms tick for page / hover transitions
@@ -378,6 +379,7 @@ void show_global_fields() {
     for (int i = 0; i < 7; ++i) if (kScales[i] == gCfg->settings.frame_scale) si = i;
     SendMessageW(C(IDC_SCALE_CB), CB_SETCURSEL, (WPARAM)si, 0);
     xui::set_check(C(IDC_DESKTOP_ONLY), gCfg->settings.desktop_only);
+    xui::set_check(C(IDC_AUTO_INGEST), gCfg->settings.auto_ingest_desktop);
 }
 
 void apply_global() {
@@ -392,6 +394,7 @@ void apply_global() {
     gCfg->settings.auto_start = autoStart;
     gCfg->settings.snap_enabled = checked(IDC_SNAP);
     gCfg->settings.animations = checked(IDC_ANIM);
+    gCfg->settings.auto_ingest_desktop = checked(IDC_AUTO_INGEST);
     gCfg->ai.enabled = checked(IDC_AI_ENABLED);
     gCfg->ai.endpoint = desk::wide_to_utf8(text(C(IDC_AI_ENDPOINT)));
     gCfg->ai.model = desk::wide_to_utf8(text(C(IDC_AI_MODEL)));
@@ -456,7 +459,7 @@ void open_config_dir() {
 void copy_share_text() {
     const std::wstring s =
         L"XiaoU Desk · 小U桌面 —— 原生 Win32 桌面收纳框\n"
-        L"把桌面图标收进一块亚克力玻璃框里，纯 C++ 编写，单文件绿色运行。\n"
+        L"把桌面项目真实移入软件收纳库，再用亚克力玻璃框显示；纯 C++ 编写，单文件绿色运行。\n"
         L"默认按 聊天 / 游戏 / 文件夹 / 文档 / 图片 / 其他文件 分类；\n"
         L"分类规则可导出为 JSON 分享给别人，导入即可复用。\n"
         L"by XiaoU Studio · MIT License";
@@ -676,18 +679,18 @@ void draw_page(Graphics& g) {
     case PAGE_ABOUT:
         badge(g, L"XU", CONTENT_X, 120, 48, 48, 12, col(C_ACCENT), 15.0f);
         txt(g, L"XiaoU Desk · 小U桌面", CONTENT_X + 62, 122, 400, 26, 16.0f, true, C_TEXT);
-        txt(g, L"版本 1.2.6 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
+        txt(g, L"版本 1.2.7 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
         ln(g, CONTENT_X, 188, CONTENT_R, 188, C_BORDER, 190);
         info_row(g, 204, L"实现", L"C++17 · Win32 API · GDI+");
         info_row(g, 230, L"窗口", L"独立分层窗口 · 逐像素 Alpha · 亚克力玻璃绘制");
         info_row(g, 256, L"许可", L"MIT License · (c) XiaoU Studio · 源码开放");
         info_row(g, 282, L"配置", L"%APPDATA%\\DesktopButler-Native\\config-v3.json");
         info_row(g, 308, L"依赖", L"仅 Windows 系统 DLL，单文件绿色运行");
-        txt(g, L"把桌面图标收进一块亚克力玻璃框里：不改动原文件，不重启 Explorer，\n"
+        txt(g, L"把桌面项目真实移动到收纳库，再用亚克力玻璃框显示：不删除、不重启 Explorer，\n"
                L"右键、拖拽、多标签叠加都尽量贴近 Windows 原生的手感。\n"
-               L"默认按 聊天 / 游戏 / 文件夹 / 文档 / 图片 / 其他文件 分类；\n"
-               L"默认开启“只显示软件”，桌面图标隐藏，文件本身不移动、不删除。\n"
-               L"分类规则可导出为 JSON 分享，导入即可套用别人的标准。",
+               L"默认按 聊天 / 游戏 / 文件夹 / 文档 / 图片 / 其他文件 分类，规则可导出分享。\n"
+               L"启动时会自动把桌面项目移入收纳库；可在托盘菜单还原到桌面，或关闭自动收纳。\n"
+               L"收纳库位于 %LOCALAPPDATA%\\DesktopButler-Native\\Library（卸载后保留）。",
             CONTENT_X, 352, 610, 88, 10.0f, false, C_SUB);
         break;
     case PAGE_CREATOR:
@@ -731,7 +734,7 @@ void paint_all(Graphics& g, int w, int h) {
     g.FillPath(&logo, &lp);
     badge(g, L"XU", 24, 26, 36, 36, 10, Color(0, 255, 255, 255), 12.0f);
     txt(g, L"XiaoU Desk", 72, 26, 130, 24, 13.0f, true, 0xFFFFFF, StringAlignmentNear, true);
-    txt(g, L"设置中心  ·  v1.2.6", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
+    txt(g, L"设置中心  ·  v1.2.7", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
     ln(g, 20, 88, 180, 88, 0xFFFFFF, 28);
 
     // nav items
@@ -968,6 +971,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         checkbox(L"开机自动启动", CONTENT_X, 204, 300, 26, IDC_AUTOSTART);
         checkbox(L"框靠近时自动吸附", CONTENT_X, 238, 300, 26, IDC_SNAP);
         checkbox(L"界面与拖拽动画", 556, 238, 280, 26, IDC_ANIM);
+        checkbox(L"启动时自动收纳桌面项目", CONTENT_X, 266, 360, 26, IDC_AUTO_INGEST);
         button(L"打开配置目录", CONTENT_X, 324, 150, 32, IDC_OPEN_CONFIG);
         button(L"查看使用说明", 388, 324, 150, 32, IDC_OPEN_HELP);
         checkbox(L"未命中规则时调用 AI 分类", CONTENT_X, 418, 300, 26, IDC_AI_ENABLED);
@@ -1008,6 +1012,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         xui::set_check(C(IDC_AUTOSTART), gCfg->settings.auto_start);
         xui::set_check(C(IDC_SNAP), gCfg->settings.snap_enabled);
         xui::set_check(C(IDC_ANIM), gCfg->settings.animations);
+        xui::set_check(C(IDC_AUTO_INGEST), gCfg->settings.auto_ingest_desktop);
         xui::set_check(C(IDC_AI_ENABLED), gCfg->ai.enabled);
         SetWindowTextW(C(IDC_AI_ENDPOINT), desk::utf8_to_wide(gCfg->ai.endpoint).c_str());
         SetWindowTextW(C(IDC_AI_MODEL), desk::utf8_to_wide(gCfg->ai.model).c_str());

@@ -6,6 +6,7 @@
 // A real shortcut / file that lives INSIDE a frame tab.
 struct DeskItem {
     std::string path;   // UTF-8 absolute path (.lnk / .exe / any file)
+    std::string origin; // original desktop path when physically moved to the library
     int col = -1;      // grid column, -1 = auto place
     int row = -1;
 };
@@ -44,6 +45,7 @@ struct GlobalSettings {
     bool desktop_only = true;     // keep frames at the desktop Z-order, never above apps
     bool snap_enabled = true;     // snap frames to each other's edges while dragging
     bool animations = true;       // drag ghost, landing, pulse and snap guide
+    bool auto_ingest_desktop = true; // move new desktop items into the managed library
 };
 
 // Optional OpenAI-compatible classifier, used only for items no rule matched.
@@ -94,6 +96,37 @@ bool import_rules_file(const std::wstring& path, AppConfig& cfg, std::string& er
 
 // Restore the built-in category profile and reclassify all items.
 bool apply_default_profile(AppConfig& cfg);
+
+// Managed library for real desktop files. It lives outside the install folder so
+// updates/uninstalls never delete user files.
+std::wstring library_dir();
+
+struct DesktopMoveResult {
+    int moved = 0;      // top-level desktop entries physically moved
+    int added = 0;      // newly discovered desktop entries (moved or failed)
+    int failed = 0;
+    std::vector<std::wstring> failedPaths;
+};
+struct DesktopRestoreResult {
+    int restored = 0;
+    int failed = 0;
+    std::vector<std::wstring> failedPaths;
+};
+
+// Physically move every top-level desktop file/folder into Library\User or
+// Library\Public, update existing frame items, and classify newly discovered
+// entries. Empty root arguments mean the real current desktop and library.
+void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
+                                   const std::wstring& userDesktop = L"",
+                                   const std::wstring& publicDesktop = L"",
+                                   const std::wstring& libraryRoot = L"");
+
+// Move library items back to their original desktop path (or the user's Desktop
+// when the original location is unavailable) and remove them from the frames.
+void restore_library_items(AppConfig& cfg, DesktopRestoreResult& result,
+                           const std::wstring& userDesktop = L"",
+                           const std::wstring& publicDesktop = L"",
+                           const std::wstring& libraryRoot = L"");
 
 // Ask the configured model to name the best group for a batch of unknown items.
 // Returns group names in the same order; empty string means "no answer".
