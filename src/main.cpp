@@ -52,7 +52,7 @@ static const wchar_t* CLASS_GUIDE = L"DesktopButlerNativeGuide";
 #define IDM_MOVE_BASE       1600   // move selected item to group i (menu)
 #define IDM_THEME_BASE     1800
 #define IDM_OPACITY_BASE   1900
-#define IDM_EXIT           1999
+#define IDM_EXIT           1500   // must not fall inside any *_BASE range (opacity used to swallow 1999)
 #define IDM_DLG_OK         2001
 #define IDM_DLG_CANCEL     2002
 #define IDM_ASSIGN_BASE    3000    // drop target picker: frame*100 + tab
@@ -1017,8 +1017,8 @@ static void handle_menu_command(int id) {
         }
         return;
     }
-    if (id >= IDM_OPACITY_BASE && id < IDM_OPACITY_BASE + 200) {
-        if (gMenuFrame < (int)gCfg.frames.size()) {
+    if (id >= IDM_OPACITY_BASE && id <= IDM_OPACITY_BASE + 100) { // ops are 50..100
+        if (gMenuFrame >= 0 && gMenuFrame < (int)gCfg.frames.size()) {
             gCfg.frames[gMenuFrame].opacity = id - IDM_OPACITY_BASE;
             save_config(gCfg);
             redraw_all();
@@ -1109,7 +1109,10 @@ static void handle_menu_command(int id) {
         PostMessageW(gMain, WM_TOGGLE_PURE, 0, 0);
         break;
     case IDM_EXIT:
-        PostQuitMessage(0);
+        // Defer with PostMessage so the TrackPopupMenuEx nested modal loop unwinds
+        // first. DefWindowProc(WM_CLOSE) -> DestroyWindow -> WM_DESTROY ->
+        // PostQuitMessage on the main loop, so WM_QUIT can't be swallowed by the menu.
+        if (gMain) PostMessageW(gMain, WM_CLOSE, 0, 0);
         break;
     }
 }

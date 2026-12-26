@@ -2,6 +2,11 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## v1.1.1 — 退出修复
+
+- **修复托盘/右键菜单「退出」无反应**：`IDM_EXIT` 原值 `1999` 落在透明度命令区间 `IDM_OPACITY_BASE(1900)+200` 内，被 `handle_menu_command` 提前当作「设置透明度」截获，导致每次点退出实际把当前框透明度设为 `99` 并写进配置，`case IDM_EXIT` 永远到不了。现将 `IDM_EXIT` 移到空闲的 `1500`、透明度区间收窄为实际使用的 `1900–2000`，并把退出改为异步 `PostMessage(WM_CLOSE)` → `DestroyWindow` → `WM_DESTROY` → `PostQuitMessage`，规避 `TrackPopupMenuEx` 嵌套模态循环吞掉 `WM_QUIT` 的经典陷阱。
+- 已实测：投递退出命令后进程与主窗口均正常消失；被误改为 99 的框透明度已可恢复默认 88。
+
 ## v1.1.0 — 分类与体验增强
 
 ### 修复
