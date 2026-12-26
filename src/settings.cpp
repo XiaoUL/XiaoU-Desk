@@ -94,6 +94,7 @@ int gNavHover = -1, gNavDown = -1;
 HWND gBtnHover = nullptr;
 HFONT gFont = nullptr;
 HBRUSH gWhiteBrush = nullptr;
+HBRUSH gFieldBrush = nullptr;
 std::wstring gOrigName;
 std::vector<std::pair<int, int>> gCtlPage;   // (control id, page or -1 for always)
 
@@ -470,8 +471,10 @@ void draw_page(Graphics& g) {
         hint(g, 137, L"这些选项对整个程序生效；拖框靠近会自动吸附；按住 Alt 拖动可临时不吸附，随时能拖走");
         ln(g, CONTENT_X, 282, CONTENT_R, 282, C_BORDER, 190);
         section(g, 294, L"配置与帮助");
-        hint(g, 320, L"配置保存在 %APPDATA%\\DesktopButler-Native\\config-v3.json；同目录放 portable.txt 可切换便携模式");
-        hint(g, 342, L"收纳框只记录文件路径，不移动或删除原文件；隐藏原生图标不影响动态壁纸");
+        txt(g, L"配置保存在 %APPDATA%\\DesktopButler-Native\\；", 556, 316, 300, 20,
+            9.0f, false, C_SUB, StringAlignmentNear, true);
+        txt(g, L"同目录放 portable.txt 可切换便携模式", 556, 336, 300, 20,
+            9.0f, false, C_SUB, StringAlignmentNear, true);
         ln(g, CONTENT_X, 362, CONTENT_R, 362, C_BORDER, 190);
         section(g, 372, L"AI 分类接口（可选）");
         hint(g, 394, L"仅在规则都没命中时调用；兼容 OpenAI Chat Completions，密钥只保存在本机配置文件");
@@ -494,7 +497,7 @@ void draw_page(Graphics& g) {
     case PAGE_ABOUT:
         badge(g, L"XU", CONTENT_X, 120, 48, 48, 12, col(C_ACCENT), 15.0f);
         txt(g, L"XiaoU Desk · 小U桌面", CONTENT_X + 62, 122, 400, 26, 16.0f, true, C_TEXT);
-        txt(g, L"版本 1.1.1 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
+        txt(g, L"版本 1.2.0 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
         ln(g, CONTENT_X, 188, CONTENT_R, 188, C_BORDER, 190);
         info_row(g, 204, L"实现", L"C++17 · Win32 API · GDI+");
         info_row(g, 230, L"窗口", L"独立分层窗口 · 逐像素 Alpha · 亚克力玻璃绘制");
@@ -546,7 +549,7 @@ void paint_all(Graphics& g, int w, int h) {
     g.FillPath(&logo, &lp);
     badge(g, L"XU", 24, 26, 36, 36, 10, Color(0, 255, 255, 255), 12.0f);
     txt(g, L"XiaoU Desk", 72, 26, 130, 24, 13.0f, true, 0xFFFFFF, StringAlignmentNear, true);
-    txt(g, L"设置中心  ·  v1.1.1", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
+    txt(g, L"设置中心  ·  v1.2.0", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
     ln(g, 20, 88, 180, 88, 0xFFFFFF, 28);
 
     // nav items
@@ -618,6 +621,36 @@ void draw_button(DRAWITEMSTRUCT* d) {
     g.DrawString(s.c_str(), (INT)s.size(), &f, RectF(x, y, w, h), &sf, &b);
 }
 
+// --- custom-drawn opacity slider -----------------------------------------
+LRESULT draw_track(NMCUSTOMDRAW* cd) {
+    if (cd->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+    HWND tb = C(IDC_OPACITY);
+    Graphics g(cd->hdc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    // cd->rc is empty at CDDS_PREPAINT; use the real client rect instead.
+    RECT cr{}; GetClientRect(tb, &cr);
+    REAL w = (REAL)(cr.right - cr.left);
+    REAL h = (REAL)(cr.bottom - cr.top);
+    int mn = (int)SendMessageW(tb, TBM_GETRANGEMIN, 0, 0);
+    int mx = (int)SendMessageW(tb, TBM_GETRANGEMAX, 0, 0);
+    int pos = (int)SendMessageW(tb, TBM_GETPOS, 0, 0);
+    REAL t = mx > mn ? (REAL)(pos - mn) / (REAL)(mx - mn) : 0.0f;
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    REAL pad = 11.0f, ty = h / 2.0f, th = 6.0f;
+    REAL tw = w - 2 * pad;
+    rr(g, pad, ty - th / 2, tw, th, 3, col(0xE1E9F6));
+    if (t > 0) rr(g, pad, ty - th / 2, tw * t, th, 3, col(C_ACCENT));
+    REAL cx = pad + tw * t, r = 9.0f;
+    SolidBrush shadow(Color(30, 30, 41, 59));
+    g.FillEllipse(&shadow, cx - r - 1.0f, ty - r - 0.5f, 2 * r + 2, 2 * r + 2);
+    SolidBrush white(col(0xFFFFFF));
+    g.FillEllipse(&white, cx - r, ty - r, 2 * r, 2 * r);
+    Pen ring(col(C_ACCENT), 2.2f);
+    g.DrawEllipse(&ring, cx - r, ty - r, 2 * r, 2 * r);
+    return CDRF_SKIPDEFAULT;
+}
+
 int nav_at(int x, int y) {
     if (x < 14 || x > 186) return -1;
     for (int i = 0; i < PAGE_COUNT; ++i) {
@@ -647,6 +680,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
         gWhiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+        gFieldBrush = CreateSolidBrush(RGB(248, 250, 255));
         xui::init(gInst);
 
         // ---- page 0: appearance
@@ -664,7 +698,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         button(L"自定义颜色", 500, 235, 132, 30, IDC_COLOR_BTN);
 
         label(L"不透明度", CONTENT_X, 282, 76);
-        ctl(TRACKBAR_CLASSW, nullptr, TBS_AUTOTICKS | TBS_HORZ | WS_TABSTOP,
+        ctl(TRACKBAR_CLASSW, nullptr, TBS_HORZ | WS_TABSTOP,
             308, 276, 260, 30, IDC_OPACITY);
         SendMessageW(C(IDC_OPACITY), TBM_SETRANGE, TRUE, MAKELONG(40, 100));
         label(L"88%", 578, 282, 50, 22, IDC_OP_LABEL);
@@ -682,7 +716,8 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         // ---- page 1: groups
         gBuildPage = PAGE_GROUPS;
-        ctl(L"LISTBOX", nullptr, WS_BORDER | WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP,
+        ctl(L"LISTBOX", nullptr, WS_BORDER | WS_VSCROLL | LBS_NOTIFY | WS_TABSTOP |
+                                  LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
             CONTENT_X, 162, 220, 220, IDC_GROUP_LB);
         button(L"＋ 新建", 462, 162, 100, 30, IDC_GROUP_NEW);
         button(L"－ 删除", 462, 200, 100, 30, IDC_GROUP_DEL);
@@ -759,9 +794,35 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(hwnd, &ps);
         return 0;
     }
-    case WM_DRAWITEM:
-        if (((DRAWITEMSTRUCT*)lp)->CtlType == ODT_BUTTON) {
-            draw_button((DRAWITEMSTRUCT*)lp);
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* d = (DRAWITEMSTRUCT*)lp;
+        if (d->CtlType == ODT_BUTTON) {
+            draw_button(d);
+            return TRUE;
+        }
+        if (d->CtlType == ODT_LISTBOX && d->CtlID == IDC_GROUP_LB) {
+            Graphics g(d->hDC);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+            REAL x = (REAL)d->rcItem.left, y = (REAL)d->rcItem.top;
+            REAL w = (REAL)(d->rcItem.right - d->rcItem.left);
+            REAL h = (REAL)(d->rcItem.bottom - d->rcItem.top);
+            bool on = (d->itemState & ODS_SELECTED) != 0;
+            SolidBrush bg(col(on ? 0xFFFFFF : 0xFFFFFF));
+            g.FillRectangle(&bg, x, y, w, h);
+            if (on) rr(g, x + 3, y + 1, w - 6, h - 2, 6, col(C_ACCENT));
+            wchar_t buf[256]{};
+            SendMessageW(d->hwndItem, LB_GETTEXT, d->itemID, (LPARAM)buf);
+            Font f(L"Microsoft YaHei UI", 10.5f, on ? FontStyleBold : FontStyleRegular, UnitPixel);
+            SolidBrush tb(col(on ? 0xFFFFFF : C_TEXT));
+            g.DrawString(buf, -1, &f, PointF(x + 12, y + (h - 16) / 2 - 1.0f), &tb);
+            return TRUE;
+        }
+        return 0;
+    }
+    case WM_MEASUREITEM:
+        if (((MEASUREITEMSTRUCT*)lp)->CtlType == ODT_LISTBOX) {
+            ((MEASUREITEMSTRUCT*)lp)->itemHeight = 24;
             return TRUE;
         }
         return 0;
@@ -776,10 +837,17 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
         HDC dc = (HDC)wp;
-        SetBkColor(dc, RGB(255, 255, 255));
+        bool focus = (GetFocus() == (HWND)lp);
+        SetBkColor(dc, focus ? RGB(255, 255, 255) : RGB(248, 250, 255));
         SetBkMode(dc, OPAQUE);
         SetTextColor(dc, RGB(30, 41, 59));
-        return (LRESULT)gWhiteBrush;
+        return (LRESULT)(focus ? gWhiteBrush : gFieldBrush);
+    }
+    case WM_NOTIFY: {
+        NMHDR* nh = (NMHDR*)lp;
+        if (nh->idFrom == IDC_OPACITY && nh->code == NM_CUSTOMDRAW)
+            return draw_track((NMCUSTOMDRAW*)lp);
+        return 0;
     }
     case WM_MOUSEMOVE: {
         POINT p{}; GetCursorPos(&p);
@@ -916,6 +984,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         if (gFont) { DeleteObject(gFont); gFont = nullptr; }
         if (gWhiteBrush) { DeleteObject(gWhiteBrush); gWhiteBrush = nullptr; }
+        if (gFieldBrush) { DeleteObject(gFieldBrush); gFieldBrush = nullptr; }
         gCtlPage.clear();
         gDlg = nullptr;
         return 0;
