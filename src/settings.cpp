@@ -79,8 +79,10 @@ enum {
     IDC_ABOUT_CONFIG = 2134, IDC_OPEN_SOURCE = 2135,
     IDC_SNAP = 2136, IDC_ANIM = 2137,
     IDC_AI_ENABLED = 2138, IDC_AI_ENDPOINT = 2139, IDC_AI_MODEL = 2140,
-    IDC_AI_KEY = 2141, IDC_AI_TEST = 2142
+    IDC_AI_KEY = 2141, IDC_AI_TEST = 2142,
+    IDC_SCALE_CB = 2143, IDC_DESKTOP_ONLY = 2144
 };
+const UINT_PTR IDT_HOVER = 78;   // polls the cursor so hover never flickers
 
 AppConfig* gCfg = nullptr;
 Hooks gHooks;
@@ -349,8 +351,22 @@ void apply_frame_fields(bool all) {
     }
 }
 
+static const int kScales[] = { 70, 80, 90, 100, 110, 120, 130 };
+
+void show_global_fields() {
+    if (!gCfg) return;
+    int si = 3;
+    for (int i = 0; i < 7; ++i) if (kScales[i] == gCfg->settings.frame_scale) si = i;
+    SendMessageW(C(IDC_SCALE_CB), CB_SETCURSEL, (WPARAM)si, 0);
+    xui::set_check(C(IDC_DESKTOP_ONLY), gCfg->settings.desktop_only);
+}
+
 void apply_global() {
     if (!gCfg) return;
+    int si = sel(C(IDC_SCALE_CB));
+    gCfg->settings.frame_scale = kScales[(si >= 0 && si < 7) ? si : 3];
+    gCfg->settings.desktop_only = checked(IDC_DESKTOP_ONLY);
+    ui::set_scale(gCfg->settings.frame_scale / 100.0f);
     bool hide = checked(IDC_HIDE_NATIVE);
     bool autoStart = checked(IDC_AUTOSTART);
     gCfg->settings.hide_native_icons = hide;
@@ -457,7 +473,7 @@ void draw_page(Graphics& g) {
         section(g, 208, L"配色与质感");
         ln(g, CONTENT_X, 366, CONTENT_R, 366, C_BORDER, 190);
         section(g, 376, L"网格");
-        hint(g, 452, L"小提示：也可以直接拖动收纳框右下角来改列数与行数");
+        hint(g, 452, L"小提示：整体大小会等比缩放所有框；也可以直接拖动框右下角来改列数与行数");
         break;
     case PAGE_GROUPS:
         section(g, 114, L"分组管理");
@@ -497,7 +513,7 @@ void draw_page(Graphics& g) {
     case PAGE_ABOUT:
         badge(g, L"XU", CONTENT_X, 120, 48, 48, 12, col(C_ACCENT), 15.0f);
         txt(g, L"XiaoU Desk · 小U桌面", CONTENT_X + 62, 122, 400, 26, 16.0f, true, C_TEXT);
-        txt(g, L"版本 1.2.0 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
+        txt(g, L"版本 1.2.1 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
         ln(g, CONTENT_X, 188, CONTENT_R, 188, C_BORDER, 190);
         info_row(g, 204, L"实现", L"C++17 · Win32 API · GDI+");
         info_row(g, 230, L"窗口", L"独立分层窗口 · 逐像素 Alpha · 亚克力玻璃绘制");
@@ -549,7 +565,7 @@ void paint_all(Graphics& g, int w, int h) {
     g.FillPath(&logo, &lp);
     badge(g, L"XU", 24, 26, 36, 36, 10, Color(0, 255, 255, 255), 12.0f);
     txt(g, L"XiaoU Desk", 72, 26, 130, 24, 13.0f, true, 0xFFFFFF, StringAlignmentNear, true);
-    txt(g, L"设置中心  ·  v1.2.0", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
+    txt(g, L"设置中心  ·  v1.2.1", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
     ln(g, 20, 88, 180, 88, 0xFFFFFF, 28);
 
     // nav items
@@ -671,6 +687,31 @@ HWND owner_button_at(POINT p) {
     return hit;
 }
 
+// Hover is polled from a timer instead of WM_MOUSEMOVE / WM_MOUSELEAVE.
+// A parent window stops receiving WM_MOUSEMOVE as soon as the cursor enters a
+// child control, but it DOES get WM_MOUSELEAVE; reacting to both makes hover
+// flip on/off every few pixels and repaint the whole dialog ("jumping").
+// Polling the real cursor position keeps the state stable and lets us
+// invalidate only the two regions that actually change.
+void track_hover(HWND hwnd) {
+    POINT p{}; GetCursorPos(&p);
+    POINT cp = p; ScreenToClient(hwnd, &cp);
+    HWND under = WindowFromPoint(p);
+    bool ours = under && (GetAncestor(under, GA_ROOT) == hwnd);
+    int nav = ours ? nav_at(cp.x, cp.y) : -1;
+    HWND bh = ours ? owner_button_at(p) : nullptr;
+    if (nav != gNavHover) {
+        gNavHover = nav;
+        RECT nr{ 10, NAV_Y0 - 4, 190, NAV_Y0 + PAGE_COUNT * NAV_STEP + 4 };
+        InvalidateRect(hwnd, &nr, FALSE);
+    }
+    if (bh != gBtnHover) {
+        if (gBtnHover) InvalidateRect(gBtnHover, nullptr, FALSE);
+        gBtnHover = bh;
+        if (gBtnHover) InvalidateRect(gBtnHover, nullptr, FALSE);
+    }
+}
+
 // --- window proc ---------------------------------------------------------
 LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -713,6 +754,11 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ctl(L"EDIT", L"4", WS_BORDER | ES_NUMBER | WS_TABSTOP, 272, 400, 60, 26, IDC_COLS_ED);
         label(L"行数", 352, 404, 40);
         ctl(L"EDIT", L"4", WS_BORDER | ES_NUMBER | WS_TABSTOP, 396, 400, 60, 26, IDC_ROWS_ED);
+        label(L"整体大小", 478, 404, 84);
+        HWND sc = ctl(L"COMBOBOX", nullptr, CBS_DROPDOWNLIST | WS_TABSTOP,
+                       568, 400, 140, 160, IDC_SCALE_CB);
+        for (const wchar_t* s : { L"70%", L"80%", L"90%", L"100%", L"110%", L"120%", L"130%" })
+            SendMessageW(sc, CB_ADDSTRING, 0, (LPARAM)s);
 
         // ---- page 1: groups
         gBuildPage = PAGE_GROUPS;
@@ -730,6 +776,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // ---- page 2: general
         gBuildPage = PAGE_GENERAL;
         checkbox(L"隐藏桌面原生图标", CONTENT_X, 170, 300, 26, IDC_HIDE_NATIVE);
+        checkbox(L"仅桌面层级（不遮挡其它应用）", 528, 170, 328, 26, IDC_DESKTOP_ONLY);
         checkbox(L"开机自动启动", CONTENT_X, 204, 300, 26, IDC_AUTOSTART);
         checkbox(L"框靠近时自动吸附", CONTENT_X, 238, 300, 26, IDC_SNAP);
         checkbox(L"拖拽与落位动画", 556, 238, 280, 26, IDC_ANIM);
@@ -767,6 +814,8 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         fill_group_list();
         show_frame_fields();
         show_group_fields();
+        show_global_fields();
+        SetTimer(hwnd, IDT_HOVER, 40, nullptr);
         xui::set_check(C(IDC_HIDE_NATIVE), gCfg->settings.hide_native_icons);
         xui::set_check(C(IDC_AUTOSTART), gCfg->settings.auto_start);
         xui::set_check(C(IDC_SNAP), gCfg->settings.snap_enabled);
@@ -849,22 +898,11 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return draw_track((NMCUSTOMDRAW*)lp);
         return 0;
     }
-    case WM_MOUSEMOVE: {
-        POINT p{}; GetCursorPos(&p);
-        POINT cp{ (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
-        int nav = nav_at(cp.x, cp.y);
-        if (nav != gNavHover) {
-            gNavHover = nav;
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        HWND bh = owner_button_at(p);
-        if (bh != gBtnHover) {
-            if (gBtnHover) InvalidateRect(gBtnHover, nullptr, FALSE);
-            gBtnHover = bh;
-            if (gBtnHover) InvalidateRect(gBtnHover, nullptr, FALSE);
-        }
+    case WM_TIMER:
+        if (wp == IDT_HOVER) track_hover(hwnd);
         return 0;
-    }
+    case WM_MOUSEMOVE:
+        return 0;   // hover is polled by IDT_HOVER, see track_hover()
     case WM_LBUTTONDOWN: {
         POINT cp{ (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
         gNavDown = nav_at(cp.x, cp.y);
@@ -877,11 +915,8 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         gNavDown = -1;
         return 0;
     }
-    case WM_MOUSELEAVE: {
-        if (gNavHover != -1) { gNavHover = -1; InvalidateRect(hwnd, nullptr, FALSE); }
-        if (gBtnHover) { InvalidateRect(gBtnHover, nullptr, FALSE); gBtnHover = nullptr; }
-        return 0;
-    }
+    case WM_MOUSELEAVE:
+        return 0;   // handled by the hover poll; never clear state here
     case WM_HSCROLL:
         if ((HWND)lp == C(IDC_OPACITY)) {
             int v = (int)SendMessageW(C(IDC_OPACITY), TBM_GETPOS, 0, 0);
@@ -982,6 +1017,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY:
+        KillTimer(hwnd, IDT_HOVER);
         if (gFont) { DeleteObject(gFont); gFont = nullptr; }
         if (gWhiteBrush) { DeleteObject(gWhiteBrush); gWhiteBrush = nullptr; }
         if (gFieldBrush) { DeleteObject(gFieldBrush); gFieldBrush = nullptr; }

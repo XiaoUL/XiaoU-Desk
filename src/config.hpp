@@ -37,6 +37,8 @@ struct GlobalSettings {
     bool hide_native_icons = true;
     bool auto_start = false;
     int  icon_size = 48;
+    int  frame_scale = 100;      // whole-frame zoom, percent (70..130)
+    bool desktop_only = true;     // keep frames at the desktop Z-order, never above apps
     bool snap_enabled = true;     // snap frames to each other's edges while dragging
     bool animations = true;       // drag ghost, landing, pulse and snap guide
 };

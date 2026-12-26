@@ -25,6 +25,7 @@ static const wchar_t* CLASS_ADD   = L"DesktopButlerNativeAdd";
 static const wchar_t* CLASS_GHOST = L"DesktopButlerNativeGhost";
 static const wchar_t* CLASS_GUIDE = L"DesktopButlerNativeGuide";
 #define IDT_ANIM 77
+#define IDT_ZORDER 79
 
 #define WM_TRAYICON    (WM_USER + 1)
 #define WM_TOGGLE_PURE (WM_USER + 2)
@@ -1717,12 +1718,55 @@ static void classify_all() {
 
 static void apply_settings_global() {
     desk::set_native_icons_visible(!gCfg.settings.hide_native_icons);
+    ui::set_scale(gCfg.settings.frame_scale / 100.0f);
     ui::set_icon_size(gCfg.settings.icon_size);
+    for (auto& f : gFrames) position_frame(f);
+}
+
+// Frames are real top-level popup windows, so once activated they can end up
+// above ordinary application windows. Desktop organizers are expected to live
+// at the desktop layer: always visible on the wallpaper, never over an app.
+// When another application is in the foreground we re-insert every frame just
+// above the shell (desktop) window in the Z-order, which keeps them below all
+// normal windows without hiding them behind the wallpaper.
+// Walk down the Z-order from a frame to the desktop shell. If any visible
+// window belonging to another application is met on the way, the frame is
+// floating above an app and must be pushed back down to the desktop layer.
+static bool frame_above_apps(HWND frame, HWND shell) {
+    HWND h = frame;
+    for (int i = 0; i < 256; ++i) {
+        h = GetWindow(h, GW_HWNDNEXT);   // next lower window in Z-order
+        if (!h) return false;
+        if (h == shell) return false;        // desktop reached: frame is at the bottom layer
+        if (!IsWindowVisible(h)) continue;
+        wchar_t cls[64]{};
+        GetClassNameW(h, cls, 64);
+        // Desktop / shell chrome belongs to explorer, not to an app window.
+        if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0)
+            continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid != GetCurrentProcessId()) return true;
+    }
+    return false;
+}
+
+static void enforce_desktop_zorder() {
+    if (!gCfg.settings.desktop_only || gPureMode || gDraggingWindow) return;
+    HWND shell = GetShellWindow();
+    if (!shell) return;
+    for (auto& f : gFrames) {
+        if (!f.hwnd || !IsWindow(f.hwnd)) continue;
+        if (!frame_above_apps(f.hwnd, shell)) continue;
+        SetWindowPos(f.hwnd, shell, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
 }
 
 static void open_settings() {
     settings::Hooks hooks;
-    hooks.on_apply = []() { save_config(gCfg); redraw_all(); };
+    hooks.on_apply = []() { save_config(gCfg); for (auto& f : gFrames) position_frame(f); };
     hooks.on_rebuild = []() { for (auto& f : gFrames) if (f.hwnd) { /* no-op */ } rebuild_frames(); };
     hooks.on_classify = []() { classify_all(); };
     hooks.on_global = []() { apply_settings_global(); };
@@ -1758,6 +1802,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TIMER:
         if (wp == IDT_ANIM) anim_tick();
+        else if (wp == IDT_ZORDER) enforce_desktop_zorder();
         return 0;
     case WM_CREATE: {
         NOTIFYICONDATAW ni{};
@@ -1827,6 +1872,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     gCfg = load_config();
     if (!gCfg.initialized || gCfg.frames.empty()) first_run_setup();
+    ui::set_scale(gCfg.settings.frame_scale / 100.0f);
     ui::set_icon_size(gCfg.settings.icon_size);
     for (auto& fr : gCfg.frames)
         for (int gi : fr.tabs)
@@ -1838,6 +1884,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     ShowWindow(gMain, SW_HIDE);
 
     rebuild_frames();
+    SetTimer(gMain, IDT_ZORDER, 300, nullptr);
     gMouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, hInst, 0);
 
     MSG msg;

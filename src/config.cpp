@@ -252,6 +252,8 @@ AppConfig load_config() {
         cfg.settings.hide_native_icons = st.at("hide_native_icons").as_bool(true);
         cfg.settings.auto_start = st.at("auto_start").as_bool(false);
         cfg.settings.icon_size = std::clamp(st.at("icon_size").as_int(48), 32, 64);
+        cfg.settings.frame_scale = std::clamp(st.at("frame_scale").as_int(100), 70, 130);
+        cfg.settings.desktop_only = st.at("desktop_only").as_bool(true);
         cfg.settings.snap_enabled = st.at("snap_enabled").as_bool(true);
         cfg.settings.animations = st.at("animations").as_bool(true);
 
@@ -315,6 +317,8 @@ void save_config(const AppConfig& cfg) {
        << (cfg.settings.hide_native_icons ? "true" : "false")
        << ", \"auto_start\": " << (cfg.settings.auto_start ? "true" : "false")
        << ", \"icon_size\": " << cfg.settings.icon_size
+       << ", \"frame_scale\": " << cfg.settings.frame_scale
+       << ", \"desktop_only\": " << (cfg.settings.desktop_only ? "true" : "false")
        << ", \"snap_enabled\": " << (cfg.settings.snap_enabled ? "true" : "false")
        << ", \"animations\": " << (cfg.settings.animations ? "true" : "false") << "},\n";
     ss << "  \"ai\": {\"enabled\": " << (cfg.ai.enabled ? "true" : "false")

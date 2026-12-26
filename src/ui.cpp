@@ -7,16 +7,23 @@ namespace ui {
 namespace {
 using namespace Gdiplus;
 
-constexpr int TAB_W = 90;
-constexpr int TAB_ASSIGN_W = 74;
-constexpr int TAB_DETACH_W = 56;
-constexpr int TAB_BTN_GAP = 4;
-constexpr int BTN_W = 28;
-constexpr int BTN_GAP = 4;
-constexpr int BTN_RIGHT = 12;
+// Internal geometry, scaled together with the exported geometry below so that
+// drawing and hit-testing always agree at any zoom level.
+int TAB_W = 90;
+int TAB_ASSIGN_W = 74;
+int TAB_DETACH_W = 56;
+int TAB_BTN_GAP = 4;
+int BTN_W = 28;
+int BTN_GAP = 4;
+int BTN_RIGHT = 12;
 
+float g_scale = 1.0f;
 int g_icon_size = 48;
 DWORD g_custom_color = 0x5B8DEF;
+
+// Round a base (100%) pixel value to the current zoom level.
+int S(int base) { return std::max(1, (int)std::lround(base * g_scale)); }
+REAL SR(int base) { return (REAL)base * g_scale; }
 
 Color c(DWORD rgb, BYTE a) {
     return Color(a, (BYTE)((rgb >> 16) & 0xFF), (BYTE)((rgb >> 8) & 0xFF), (BYTE)(rgb & 0xFF));
@@ -80,7 +87,7 @@ int tab_width(int bw, int tabCount) {
     int available = bw - PAD_X * 2 - TAB_ASSIGN_W - TAB_DETACH_W - TAB_BTN_GAP;
     int n = std::min(tabCount, 4);
     if (n < 1) n = 1;
-    return std::max(48, available / n);
+    return std::max(S(48), available / n);
 }
 
 } // namespace
@@ -119,7 +126,23 @@ const Theme theme_for(int index, DWORD customColor, bool useCustom) {
     return theme_at(index);
 }
 
-int icon_size() { return g_icon_size; }
+// Exported geometry (physical pixels at the current zoom).
+int TITLE_H = 42, TAB_H = 34, CELL_W = 96, CELL_H = 104;
+int PAD_X = 14, PAD_Y = 10, PAD_BOTTOM = 14, RADIUS = 14, SHADOW = 8;
+
+float scale() { return g_scale; }
+void set_scale(float s) {
+    g_scale = std::clamp(s, 0.70f, 1.30f);
+    TITLE_H = S(42);  TAB_H = S(34);
+    CELL_W  = S(96);  CELL_H = S(104);
+    PAD_X   = S(14);  PAD_Y = S(10);
+    PAD_BOTTOM = S(14); RADIUS = S(14); SHADOW = S(8);
+    TAB_W = S(90); TAB_ASSIGN_W = S(74); TAB_DETACH_W = S(56);
+    TAB_BTN_GAP = S(4);
+    BTN_W = S(28); BTN_GAP = S(4); BTN_RIGHT = S(12);
+}
+
+int icon_size() { return std::clamp(S(g_icon_size), 20, 96); }
 void set_icon_size(int px) { g_icon_size = std::clamp(px, 32, 64); }
 
 int content_top(int tabCount) { return TITLE_H + (tabCount > 1 ? TAB_H : 0); }
@@ -139,7 +162,7 @@ RECT tile_rect(int col, int row, int tabCount) {
 
 int title_button_at(int x, int y, int w) {
     w -= SHADOW;
-    if (y < 6 || y > TITLE_H - 4) return BTN_NONE;
+    if (y < S(6) || y > TITLE_H - S(4)) return BTN_NONE;
     int right = w - BTN_RIGHT;
     int collapseL = right - BTN_W;
     int settingsL = collapseL - BTN_GAP - BTN_W;
@@ -190,9 +213,9 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
 
     // Soft drop shadow
     for (int i = 3; i >= 1; --i) {
-        int off = i * 2;
+        int off = i * S(2);
         SolidBrush sh(Color((BYTE)(12 + i * 5), 0, 0, 0));
-        fill_rounded(g, off, off + 1, bw, bh, RADIUS + 2, sh);
+        fill_rounded(g, off, off + 1, bw, bh, RADIUS + S(2), sh);
     }
 
     // Acrylic body
@@ -205,9 +228,9 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
         GraphicsPath p; build_rounded(p, 0, 0, bw, bh, RADIUS);
         Region clip(&p);
         g.SetClip(&clip);
-        LinearGradientBrush sheen(Point(0, 0), Point(0, std::min(bh, 90)),
+        LinearGradientBrush sheen(Point(0, 0), Point(0, std::min(bh, S(90))),
             Color(t.dark ? 26 : 70, 255, 255, 255), Color(0, 255, 255, 255));
-        g.FillRectangle(&sheen, 0, 0, bw, std::min(bh, 90));
+        g.FillRectangle(&sheen, 0, 0, bw, std::min(bh, S(90)));
         g.ResetClip();
     }
 
@@ -217,12 +240,12 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     GraphicsPath outline; build_rounded(outline, 0.5f, 0.5f, bw - 1, bh - 1, RADIUS);
     g.DrawPath(&borderPen, &outline);
     Pen inner(c(t.border, (BYTE)(t.dark ? 40 : 120)), 1.0f);
-    GraphicsPath innerPath; build_rounded(innerPath, 2, 2, bw - 4, bh - 4, RADIUS - 2);
+    GraphicsPath innerPath; build_rounded(innerPath, S(2), S(2), bw - S(4), bh - S(4), RADIUS - S(2));
     g.DrawPath(&inner, &innerPath);
 
     // Ripple that expands outward for one moment after a landing / snap.
     if (pulse > 0.01f) {
-        int grow = (int)(7.0f * (1.0f - pulse));
+        int grow = (int)(SR(7) * (1.0f - pulse));
         Pen glow(c(t.accent, (BYTE)(205 * pulse)), 1.5f + 2.0f * pulse);
         GraphicsPath gp;
         build_rounded(gp, (REAL)(-grow / 2.0f), (REAL)(-grow / 2.0f),
@@ -230,11 +253,11 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
         g.DrawPath(&glow, &gp);
     }
 
-    Font titleFont(L"Microsoft YaHei UI", 11.0f, FontStyleBold, UnitPixel);
-    Font subFont(L"Microsoft YaHei UI", 8.5f, FontStyleRegular, UnitPixel);
-    Font symFont(L"Segoe UI Symbol", 11.5f, FontStyleRegular, UnitPixel);
-    Font labelFont(L"Microsoft YaHei UI", 9.5f, FontStyleRegular, UnitPixel);
-    Font tabFont(L"Microsoft YaHei UI", 9.5f, FontStyleRegular, UnitPixel);
+    Font titleFont(L"Microsoft YaHei UI", 11.0f * g_scale, FontStyleBold, UnitPixel);
+    Font subFont(L"Microsoft YaHei UI", 8.5f * g_scale, FontStyleRegular, UnitPixel);
+    Font symFont(L"Segoe UI Symbol", 11.5f * g_scale, FontStyleRegular, UnitPixel);
+    Font labelFont(L"Microsoft YaHei UI", 9.5f * g_scale, FontStyleRegular, UnitPixel);
+    Font tabFont(L"Microsoft YaHei UI", 9.5f * g_scale, FontStyleRegular, UnitPixel);
     SolidBrush textBrush(c(t.text, 255));
     SolidBrush subBrush(c(t.subtext, 235));
     SolidBrush accentBrush(c(t.accent, 255));
@@ -247,10 +270,10 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
 
     // Accent marker + title
     SolidBrush marker(c(t.accent, 230));
-    fill_rounded(g, PAD_X + 1, TITLE_H / 2 - 8, 4, 16, 2, marker);
-    int titleL = PAD_X + 13;
+    fill_rounded(g, PAD_X + 1, TITLE_H / 2 - S(8), S(4), S(16), S(2), marker);
+    int titleL = PAD_X + S(13);
     int btnL = bw - BTN_RIGHT - 3 * BTN_W - 2 * BTN_GAP;
-    RectF titleRect((REAL)titleL, 3.0f, (REAL)std::max(40, btnL - titleL - 8), (REAL)(TITLE_H - 6));
+    RectF titleRect((REAL)titleL, SR(3), (REAL)std::max(S(40), btnL - titleL - S(8)), (REAL)(TITLE_H - S(6)));
     g.DrawString(title.c_str(), (int)title.size(), &titleFont, titleRect, &sf, &textBrush);
 
     // Title-bar buttons
@@ -264,9 +287,9 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     };
     for (const Btn& b : btns) {
         SolidBrush bb(Color(t.dark ? 26 : 40, 255, 255, 255));
-        fill_rounded(g, b.x, 7, BTN_W, TITLE_H - 14, 7, bb);
-        g.DrawString(b.s, 1, &symFont, RectF((REAL)b.x, 6.0f, (REAL)BTN_W, (REAL)(TITLE_H - 12)),
-                     &sf, &textBrush);
+        fill_rounded(g, b.x, S(7), BTN_W, TITLE_H - S(14), S(7), bb);
+        g.DrawString(b.s, 1, &symFont,
+            RectF((REAL)b.x, SR(6), (REAL)BTN_W, (REAL)(TITLE_H - S(12))), &sf, &textBrush);
     }
 
     // Tab strip (only for stacked frames)
@@ -278,33 +301,33 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
         for (int i = 0; i < n; ++i) {
             const TabLabel& tl = tabs[i];
             int x = PAD_X + i * tw;
-            int y = TITLE_H + 4;
-            int th = TAB_H - 8;
+            int y = TITLE_H + S(4);
+            int th = TAB_H - S(8);
             if (tl.active) {
                 SolidBrush active(Color(t.dark ? 42 : 34,
                     (BYTE)((t.accent >> 16) & 0xFF), (BYTE)((t.accent >> 8) & 0xFF), (BYTE)(t.accent & 0xFF)));
-                fill_rounded(g, x + 2, y, tw - 4, th, 7, active);
+                fill_rounded(g, x + S(2), y, tw - S(4), th, S(7), active);
                 SolidBrush bar(c(t.accent, 245));
-                g.FillRectangle(&bar, x + tw / 2 - 12, y + th - 3, 24, 3);
+                g.FillRectangle(&bar, x + tw / 2 - S(12), y + th - S(3), S(24), S(3));
             }
-            std::wstring label = fit_line(g, tabFont, tl.name, (float)(tw - 14));
+            std::wstring label = fit_line(g, tabFont, tl.name, (float)(tw - S(14)));
             g.DrawString(label.c_str(), (int)label.size(), &tabFont,
-                RectF((REAL)(x + 2), (REAL)y, (REAL)(tw - 4), (REAL)(th - 2)), &sf,
+                RectF((REAL)(x + S(2)), (REAL)y, (REAL)(tw - S(4)), (REAL)(th - S(2))), &sf,
                 tl.active ? &textBrush : &subBrush);
         }
         int ax = bw - PAD_X - TAB_ASSIGN_W;
         int dx = ax - TAB_BTN_GAP - TAB_DETACH_W;
         SolidBrush db(tabBtnHover == 1 ? Color(60, 255, 255, 255)
                                       : Color(t.dark ? 22 : 30, 255, 255, 255));
-        fill_rounded(g, dx, TITLE_H + 4, TAB_DETACH_W, TAB_H - 8, 7, db);
+        fill_rounded(g, dx, TITLE_H + S(4), TAB_DETACH_W, TAB_H - S(8), S(7), db);
         g.DrawString(L"拆出", 2, &tabFont,
-            RectF((REAL)dx, (REAL)(TITLE_H + 4), (REAL)TAB_DETACH_W, (REAL)(TAB_H - 10)),
+            RectF((REAL)dx, (REAL)(TITLE_H + S(4)), (REAL)TAB_DETACH_W, (REAL)(TAB_H - S(10))),
             &sf, &subBrush);
         SolidBrush ab(tabBtnHover == 2 ? Color(60, 255, 255, 255)
                                       : Color(t.dark ? 22 : 30, 255, 255, 255));
-        fill_rounded(g, ax, TITLE_H + 4, TAB_ASSIGN_W, TAB_H - 8, 7, ab);
+        fill_rounded(g, ax, TITLE_H + S(4), TAB_ASSIGN_W, TAB_H - S(8), S(7), ab);
         g.DrawString(L"分配 ▾", 4, &tabFont,
-            RectF((REAL)ax, (REAL)(TITLE_H + 4), (REAL)TAB_ASSIGN_W, (REAL)(TAB_H - 10)),
+            RectF((REAL)ax, (REAL)(TITLE_H + S(4)), (REAL)TAB_ASSIGN_W, (REAL)(TAB_H - S(10))),
             &sf, &subBrush);
     }
 
@@ -318,11 +341,11 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     if (dropActive) {
         SolidBrush overlay(Color(28, (BYTE)((t.accent >> 16) & 0xFF),
             (BYTE)((t.accent >> 8) & 0xFF), (BYTE)(t.accent & 0xFF)));
-        g.FillRectangle(&overlay, 3, content_top(tabCount), bw - 6,
-                        bh - content_top(tabCount) - 3);
+        g.FillRectangle(&overlay, S(3), content_top(tabCount), bw - S(6),
+                        bh - content_top(tabCount) - S(3));
     }
 
-    const float maxW = (float)(CELL_W - 10);
+    const float maxW = (float)(CELL_W - S(10));
     for (size_t i = 0; i < tiles.size(); ++i) {
         const Tile& tile = tiles[i];
         RECT r = tile_rect(tile.col, tile.row, tabCount);
@@ -332,22 +355,22 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
         bool landing = ((int)i == landTile && landP < 0.999f);
         float lp = landing ? landP : 1.0f;
         if (landing) {
-            int grow = (int)(20.0f * (1.0f - lp));
+            int grow = (int)(SR(20) * (1.0f - lp));
             SolidBrush glow(Color((BYTE)(95 * (1.0f - lp)),
                 (BYTE)((t.accent >> 16) & 0xFF), (BYTE)((t.accent >> 8) & 0xFF),
                 (BYTE)(t.accent & 0xFF)));
-            fill_rounded(g, r.left + 3 - grow / 2, r.top + 2 - grow / 2,
-                         CELL_W - 6 + grow, CELL_H - 6 + grow, 10 + grow / 2, glow);
+            fill_rounded(g, r.left + S(3) - grow / 2, r.top + S(2) - grow / 2,
+                         CELL_W - S(6) + grow, CELL_H - S(6) + grow, S(10) + grow / 2, glow);
         }
 
         if (hovered || dragged) {
             SolidBrush hl(dragged
                 ? Color(46, (BYTE)((t.accent >> 16) & 0xFF), (BYTE)((t.accent >> 8) & 0xFF), (BYTE)(t.accent & 0xFF))
                 : Color(t.dark ? 22 : 40, 255, 255, 255));
-            fill_rounded(g, r.left + 3, r.top + 2, CELL_W - 6, CELL_H - 6, 10, hl);
+            fill_rounded(g, r.left + S(3), r.top + S(2), CELL_W - S(6), CELL_H - S(6), S(10), hl);
             Pen edge(dragged ? c(t.accent, 200) : c(t.border, t.dark ? 60 : 130),
                      dragged ? 1.4f : 1.0f);
-            GraphicsPath hp; build_rounded(hp, r.left + 3, r.top + 2, CELL_W - 6, CELL_H - 6, 10);
+            GraphicsPath hp; build_rounded(hp, r.left + S(3), r.top + S(2), CELL_W - S(6), CELL_H - S(6), S(10));
             g.DrawPath(&edge, &hp);
         }
 
@@ -356,7 +379,7 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
             if (bmp) {
                 int isz = (int)(icon_size() * (0.62f + 0.38f * lp));
                 int ix = r.left + (CELL_W - isz) / 2;
-                int iy = r.top + 12 + (48 - isz) / 2;
+                int iy = r.top + S(12) + (S(48) - isz) / 2;
                 if (landing) {
                     ImageAttributes ia;
                     ColorMatrix cm{};
@@ -374,8 +397,8 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
 
         std::wstring l1, l2;
         wrap_two_lines(g, labelFont, tile.label, maxW, l1, l2);
-        RectF line1((REAL)(r.left + 5), (REAL)(r.top + 62), maxW, 17.0f);
-        RectF line2((REAL)(r.left + 5), (REAL)(r.top + 78), maxW, 17.0f);
+        RectF line1((REAL)(r.left + S(5)), (REAL)(r.top + S(62)), maxW, SR(17));
+        RectF line2((REAL)(r.left + S(5)), (REAL)(r.top + S(78)), maxW, SR(17));
         sf.SetAlignment(StringAlignmentCenter);
         SolidBrush landBrush(fade(c(t.text, 255), lp));
         Brush* useBrush = landing ? (Brush*)&landBrush : (Brush*)&textBrush;
@@ -396,8 +419,8 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     // Resize grip
     Pen grip(c(t.subtext, 150), 1.0f);
     for (int i = 0; i < 3; ++i)
-        g.DrawLine(&grip, (REAL)(bw - 13), (REAL)(bh - 6 - i * 4),
-                   (REAL)(bw - 6 - i * 4), (REAL)(bh - 13));
+        g.DrawLine(&grip, (REAL)(bw - S(13)), (REAL)(bh - S(6) - i * S(4)),
+                   (REAL)(bw - S(6) - i * S(4)), (REAL)(bh - S(13)));
 }
 
 void draw_ghost(HDC hdc, int w, int h, HICON icon, const std::wstring& label,

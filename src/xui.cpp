@@ -223,12 +223,15 @@ LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             SetPropW(h, PROP_HOVER, (HANDLE)1);
             TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
             TrackMouseEvent(&t);
-            paint_frame(h);
+            // Let the control's own WM_PAINT repaint the rounded frame. Drawing
+            // straight into GetWindowDC here fights with the dialog's buffered
+            // paint and makes the outline flicker while the cursor moves.
+            InvalidateRect(h, nullptr, FALSE);
         }
         break;
     case WM_MOUSELEAVE:
         RemovePropW(h, PROP_HOVER);
-        paint_frame(h);
+        InvalidateRect(h, nullptr, FALSE);
         break;
     case WM_NCDESTROY:
         RemovePropW(h, PROP_HOVER);

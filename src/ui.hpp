@@ -16,18 +16,23 @@ typedef ULONG PROPID;
 
 namespace ui {
 
-// Geometry (physical pixels)
-constexpr int TITLE_H    = 42;   // header with title + buttons
-constexpr int TAB_H      = 34;   // tab strip, only when a frame hosts >1 group
-constexpr int CELL_W     = 96;
-constexpr int CELL_H     = 104;
-constexpr int PAD_X      = 14;
-constexpr int PAD_Y      = 10;
-constexpr int PAD_BOTTOM = 14;
-constexpr int RADIUS     = 14;
-constexpr int SHADOW     = 8;   // reserved margin for the drop shadow
+// Geometry (physical pixels). These are runtime values so the whole frame can
+// be zoomed from the settings center; set_scale() rescales all of them together,
+// including hit-testing helpers, so drawing and mouse input never disagree.
+extern int TITLE_H;    // header with title + buttons
+extern int TAB_H;     // tab strip, only when a frame hosts >1 group
+extern int CELL_W;
+extern int CELL_H;
+extern int PAD_X;
+extern int PAD_Y;
+extern int PAD_BOTTOM;
+extern int RADIUS;
+extern int SHADOW;    // reserved margin for the drop shadow
 
-constexpr int frame_width(int cols) { return PAD_X * 2 + cols * CELL_W + SHADOW; }
+float scale();
+void  set_scale(float s);        // 0.70 .. 1.30
+
+inline int frame_width(int cols) { return PAD_X * 2 + cols * CELL_W + SHADOW; }
 int content_top(int tabCount);
 int frame_height(int rows, int tabCount);
 RECT tile_rect(int col, int row, int tabCount);
