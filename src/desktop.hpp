@@ -1,0 +1,63 @@
+#pragma once
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <string>
+#include <vector>
+
+namespace desk {
+
+// Convert UTF-8 <-> UTF-16.
+std::wstring utf8_to_wide(const std::string& s);
+std::string wide_to_utf8(const std::wstring& s);
+
+// Real files on the desktop (user + public), sorted by name.
+std::vector<std::wstring> enum_desktop_files();
+
+// Short display label for a path (extension stripped).
+std::wstring display_name(const std::wstring& path);
+
+// Cached HICON for a file / shortcut, 48x48 when available. Do not destroy.
+HICON icon_for(const std::wstring& path);
+
+// Launch a shortcut or file with the shell's default verb.
+bool launch(const std::wstring& path);
+
+// Open the folder that contains the file and select it.
+void reveal(const std::wstring& path);
+
+// Hide / show native desktop icons (toggles Explorer's own state, no restart).
+void set_native_icons_visible(bool visible);
+bool native_icons_visible();
+
+// Screen point is over the bare desktop (used for double-click pure mode).
+bool is_empty_desktop_point(POINT pt);
+
+// Real Windows shell context menu for a file, merged into an existing popup menu.
+// Commands occupy ids [base, base+1000). Forward menu messages through handle().
+struct ShellMenu {
+    void* cm = nullptr;      // IContextMenu*
+    void* cm3 = nullptr;     // IContextMenu3* (may equal cm)
+    void* folder = nullptr;  // IShellFolder*
+    void* child = nullptr;   // LPCITEMID_CHILD
+    void* full = nullptr;    // PIDLIST_ABSOLUTE
+    UINT base = 0;
+    void release();
+    bool handle(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result);
+    void invoke(HWND owner, UINT id);
+};
+
+bool build_shell_menu(HMENU menu, const std::wstring& path, UINT base, ShellMenu& out);
+
+// Small (16x16) system icon for a path, for menu bitmaps. Caller destroys.
+HICON small_icon_for(const std::wstring& path);
+
+// Set/unset "run at logon" (HKCU\...\Run).
+bool auto_start_enabled();
+void set_auto_start(bool on);
+
+} // namespace desk

@@ -1,0 +1,288 @@
+#include "desktop.hpp"
+#include <shlobj.h>
+#include <algorithm>
+#include <map>
+
+namespace desk {
+namespace {
+
+// IID_IImageList (46eb5926-582e-4017-9fdf-e8998daa0950)
+static const GUID IID_IImageList_ =
+    { 0x46eb5926, 0x582e, 0x4017, { 0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50 } };
+
+HWND find_defview() {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    HWND dv = progman ? FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr) : nullptr;
+    if (!dv) {
+        HWND worker = nullptr;
+        while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr))) {
+            HWND d = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
+            if (d) { dv = d; break; }
+        }
+    }
+    return dv;
+}
+
+HWND find_listview() {
+    HWND dv = find_defview();
+    return dv ? FindWindowExW(dv, nullptr, L"SysListView32", L"FolderView") : nullptr;
+}
+
+std::wstring lower(std::wstring s) {
+    for (wchar_t& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+} // namespace
+
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring out(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), n);
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring& s) {
+    if (s.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    std::string out(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::vector<std::wstring> enum_desktop_files() {
+    std::vector<std::wstring> dirs;
+    wchar_t buf[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOP, nullptr, SHGFP_TYPE_CURRENT, buf)))
+        dirs.push_back(buf);
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, buf)))
+        dirs.push_back(buf);
+
+    std::vector<std::wstring> out;
+    for (const auto& dir : dirs) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            std::wstring name = fd.cFileName;
+            if (name == L"." || name == L"..") continue;
+            if (lower(name) == L"desktop.ini") continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring ext;
+            size_t dot = name.rfind(L'.');
+            if (dot != std::wstring::npos) ext = lower(name.substr(dot));
+            if (ext != L".lnk" && ext != L".url" && ext != L".exe" &&
+                ext != L".bat" && ext != L".cmd") continue;
+            out.push_back(dir + L"\\" + name);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    std::sort(out.begin(), out.end(), [](const std::wstring& a, const std::wstring& b) {
+        return lower(display_name(a)) < lower(display_name(b));
+    });
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::wstring display_name(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    std::wstring name = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+    std::wstring low = lower(name);
+    for (const wchar_t* ext : { L".lnk", L".url", L".exe", L".bat", L".cmd" }) {
+        std::wstring e(ext);
+        if (low.size() > e.size() && low.compare(low.size() - e.size(), e.size(), e) == 0) {
+            name.resize(name.size() - e.size());
+            break;
+        }
+    }
+    return name;
+}
+
+HICON icon_for(const std::wstring& path) {
+    static std::map<std::wstring, HICON> cache;
+    auto it = cache.find(path);
+    if (it != cache.end()) return it->second;
+
+    HICON icon = nullptr;
+    SHFILEINFOW sfi{};
+    DWORD_PTR r = SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX);
+    if (r) {
+        HIMAGELIST himl = nullptr;
+        if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, IID_IImageList_, (void**)&himl)) && himl) {
+            icon = ImageList_GetIcon(himl, sfi.iIcon, ILD_TRANSPARENT);
+        }
+    }
+    if (!icon) {
+        SHFILEINFOW s2{};
+        if (SHGetFileInfoW(path.c_str(), 0, &s2, sizeof(s2), SHGFI_ICON | SHGFI_LARGEICON))
+            icon = s2.hIcon;
+    }
+    cache[path] = icon;
+    return icon;
+}
+
+bool launch(const std::wstring& path) {
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return (INT_PTR)r > 32;
+}
+
+void reveal(const std::wstring& path) {
+    std::wstring arg = L"/select,\"" + path + L"\"";
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+bool native_icons_visible() {
+    HWND lv = find_listview();
+    return lv && IsWindowVisible(lv);
+}
+
+void set_native_icons_visible(bool visible) {
+    HWND dv = find_defview();
+    HWND lv = find_listview();
+    if (!dv || !lv) return;
+    auto shown = [&]() { return IsWindowVisible(lv) != FALSE; };
+    if (shown() == visible) return;
+    for (int i = 0; i < 2 && shown() != visible; ++i) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(dv, WM_COMMAND, 0x7402, 0, SMTO_ABORTIFHUNG, 500, &res);
+        Sleep(150);
+    }
+    if (shown() != visible) ShowWindow(lv, visible ? SW_SHOW : SW_HIDE);
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+            0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        DWORD v = visible ? 0 : 1;
+        RegSetValueExW(key, L"HideIcons", 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+        RegCloseKey(key);
+    }
+}
+
+bool is_empty_desktop_point(POINT pt) {
+    HWND under = WindowFromPoint(pt);
+    wchar_t cls[128]{};
+    GetClassNameW(under, cls, 128);
+    return std::wstring(cls) == L"SysListView32" || std::wstring(cls) == L"SHELLDLL_DefView" ||
+           std::wstring(cls) == L"Progman" || std::wstring(cls) == L"WorkerW";
+}
+
+// ---------------------------------------------------------------------------
+// Real shell context menu
+// ---------------------------------------------------------------------------
+void ShellMenu::release() {
+    IContextMenu3* c3 = (IContextMenu3*)cm3;
+    IContextMenu* c = (IContextMenu*)cm;
+    if (c3 && c3 != (IContextMenu3*)c) c3->Release();
+    if (c) c->Release();
+    IShellFolder* f = (IShellFolder*)folder;
+    if (f) f->Release();
+    if (full) CoTaskMemFree(full);
+    cm = cm3 = folder = child = full = nullptr;
+}
+
+bool ShellMenu::handle(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result) {
+    IContextMenu3* c3 = (IContextMenu3*)cm3;
+    if (c3) {
+        LRESULT r = 0;
+        if (SUCCEEDED(c3->HandleMenuMsg2(msg, wp, lp, &r))) {
+            if (result) *result = r;
+            return true;
+        }
+    }
+    IContextMenu2* c2 = nullptr;
+    IContextMenu* c = (IContextMenu*)cm;
+    if (c && SUCCEEDED(c->QueryInterface(IID_IContextMenu2, (void**)&c2))) {
+        c2->HandleMenuMsg(msg, wp, lp);
+        c2->Release();
+        return true;
+    }
+    return false;
+}
+
+void ShellMenu::invoke(HWND owner, UINT id) {
+    IContextMenu* c = (IContextMenu*)cm;
+    if (!c || id < base || id >= base + 1000) return;
+    CMINVOKECOMMANDINFOEX ci{};
+    ci.cbSize = sizeof(ci);
+    ci.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+    ci.hwnd = owner;
+    ci.lpVerbW = MAKEINTRESOURCEW(id - base);
+    ci.lpVerb = MAKEINTRESOURCEA(id - base);
+    ci.nShow = SW_SHOWNORMAL;
+    GetCursorPos(&ci.ptInvoke);
+    c->InvokeCommand((CMINVOKECOMMANDINFO*)&ci);
+}
+
+bool build_shell_menu(HMENU menu, const std::wstring& path, UINT base, ShellMenu& out) {
+    out = ShellMenu{};
+    out.base = base;
+    PIDLIST_ABSOLUTE full = nullptr;
+    SFGAOF attrs = 0;
+    if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &full, 0, &attrs)) || !full) return false;
+    IShellFolder* folder = nullptr;
+    PCUITEMID_CHILD child = nullptr;
+    if (FAILED(SHBindToParent(full, IID_IShellFolder, (void**)&folder, &child)) || !folder) {
+        CoTaskMemFree(full);
+        return false;
+    }
+    IContextMenu* cm = nullptr;
+    HRESULT hr = folder->GetUIObjectOf(nullptr, 1, &child, IID_IContextMenu, nullptr, (void**)&cm);
+    if (FAILED(hr) || !cm) {
+        folder->Release(); CoTaskMemFree(full);
+        return false;
+    }
+    const UINT last = base + 1000;
+    hr = cm->QueryContextMenu(menu, 0, base, last, CMF_NORMAL | CMF_EXPLORE);
+    if (FAILED(hr)) {
+        cm->Release(); folder->Release(); CoTaskMemFree(full);
+        return false;
+    }
+    IContextMenu3* c3 = nullptr;
+    if (SUCCEEDED(cm->QueryInterface(IID_IContextMenu3, (void**)&c3)) && c3) out.cm3 = c3;
+    else out.cm3 = cm;   // HandleMenuMsg via IContextMenu2 fallback
+    out.cm = cm;
+    out.folder = folder;
+    out.child = (void*)child;
+    out.full = full;
+    return true;
+}
+
+HICON small_icon_for(const std::wstring& path) {
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON))
+        return sfi.hIcon;
+    return nullptr;
+}
+
+bool auto_start_enabled() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return false;
+    wchar_t buf[MAX_PATH]{};
+    DWORD sz = sizeof(buf), type = 0;
+    LONG r = RegQueryValueExW(k, L"DesktopButler", nullptr, &type, (BYTE*)buf, &sz);
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
+}
+
+void set_auto_start(bool on) {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS)
+        return;
+    if (on) {
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\"";
+        RegSetValueExW(k, L"DesktopButler", 0, REG_SZ, (const BYTE*)cmd.c_str(),
+                       (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(k, L"DesktopButler");
+    }
+    RegCloseKey(k);
+}
+
+} // namespace desk

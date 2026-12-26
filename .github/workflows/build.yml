@@ -1,0 +1,69 @@
+name: Build XiaoU Desk
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+
+      - name: Compile app resources
+        run: windres -i src/app.rc -o src/app_res.o --include-dir=src -O coff
+
+      - name: Compile XiaoUDesk.exe
+        run: >-
+          g++ -std=c++17 -O2 -municode -mwindows -static
+          -o XiaoUDesk.exe
+          src/main.cpp src/desktop.cpp src/config.cpp src/ui.cpp src/settings.cpp src/app_res.o
+          -lgdiplus -lcomctl32 -lshell32 -lole32 -lcomdlg32 -luuid
+
+      - name: Compile installer resources
+        run: >-
+          windres -i installer/setup.rc -o installer/setup_res.o
+          --include-dir=installer --include-dir=src -O coff
+
+      - name: Compile XiaoUDesk-Setup.exe
+        run: >-
+          g++ -std=c++17 -O2 -municode -mwindows -static
+          -o XiaoUDesk-Setup.exe
+          installer/setup.cpp installer/setup_res.o
+          -lgdiplus -lcomctl32 -lshell32 -lole32 -luuid -lshlwapi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: XiaoU-Desk-Windows
+          path: |
+            XiaoUDesk.exe
+            XiaoUDesk-Setup.exe
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            XiaoUDesk-Setup.exe
+            XiaoUDesk.exe
+          body_path: CHANGELOG.md
+          generate_release_notes: true

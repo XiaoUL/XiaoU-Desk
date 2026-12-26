@@ -1,0 +1,15 @@
+# Build outputs (source is committed; binaries go to Releases)
+XiaoUDesk.exe
+XiaoUDesk-Setup.exe
+*.o
+*.obj
+*.log
+
+# Local verification artifacts
+_*.png
+_*.txt
+dbg_*.txt
+
+# Portable-mode runtime data
+data/
+portable.txt

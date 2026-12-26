@@ -1,0 +1,522 @@
+// XiaoU Desk Setup / Uninstaller - native Win32, no third-party runtime.
+// Build: see build_setup.bat
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <objbase.h>
+#include <commctrl.h>
+#include <gdiplus.h>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+#pragma comment(lib, "shell32.lib")
+
+#define IDR_PAYLOAD   201
+#define IDR_APPICON   202
+#define IDI_APPICON   101
+
+#define IDC_DIR_EDIT   1001
+#define IDC_BROWSE     1002
+#define IDC_DESKTOP    1003
+#define IDC_STARTMENU  1004
+#define IDC_AUTOSTART  1005
+#define IDC_INSTALL    1006
+#define IDC_CANCEL     1007
+#define IDC_LAUNCH     1008
+
+static const wchar_t* APP_NAME  = L"XiaoU Desk";
+static const wchar_t* APP_VER   = L"1.0.0";
+static const wchar_t* PUBLISHER = L"XiaoU Studio";
+static const wchar_t* UNINST_KEY =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XiaoU Desk";
+static const wchar_t* RUN_KEY =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* RUN_VALUE = L"DesktopButler"; // kept in sync with app's set_auto_start
+
+static HINSTANCE gInst;
+static HWND gDlg;
+static ULONG_PTR gGdiToken;
+static int  gStage = 0;          // 0 = options, 1 = installing, 2 = done
+static std::wstring gDir;
+static std::wstring gStatus;
+
+// ---------------------------------------------------------------------------
+static std::wstring exe_path() {
+    wchar_t buf[MAX_PATH * 2]; GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
+    return buf;
+}
+static std::wstring parent_of(const std::wstring& p) {
+    size_t k = p.find_last_of(L"\\/");
+    return k == std::wstring::npos ? L"" : p.substr(0, k);
+}
+static std::wstring join(const std::wstring& a, const std::wstring& b) {
+    if (a.empty()) return b;
+    return a + (a.back() == L'\\' || a.back() == L'/' ? L"" : L"\\") + b;
+}
+static bool iequals(std::wstring a, std::wstring b) {
+    std::transform(a.begin(), a.end(), a.begin(), ::towlower);
+    std::transform(b.begin(), b.end(), b.begin(), ::towlower);
+    return a == b;
+}
+static std::wstring default_dir() {
+    wchar_t* local = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+        std::wstring s = join(local, L"XiaoU Desk"); CoTaskMemFree(local); return s;
+    }
+    return join(parent_of(exe_path()), L"XiaoU Desk");
+}
+static std::wstring known_path(REFKNOWNFOLDERID id) {
+    wchar_t* p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) {
+        std::wstring s = p; CoTaskMemFree(p); return s;
+    }
+    return L"";
+}
+static void ensure_dir(const std::wstring& d) { SHCreateDirectoryExW(nullptr, d.c_str(), nullptr); }
+
+static bool reg_set_str(HKEY root, const wchar_t* sub, const wchar_t* name, const std::wstring& val) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(root, sub, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    LONG r = RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)val.c_str(),
+                           (DWORD)(val.size() + 1) * sizeof(wchar_t));
+    RegCloseKey(k); return r == ERROR_SUCCESS;
+}
+static bool reg_set_dword(HKEY root, const wchar_t* sub, const wchar_t* name, DWORD val) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(root, sub, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    LONG r = RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+    RegCloseKey(k); return r == ERROR_SUCCESS;
+}
+static std::wstring reg_get_str(HKEY root, const wchar_t* sub, const wchar_t* name) {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return L"";
+    DWORD sz = 0, type = 0;
+    RegQueryValueExW(k, name, nullptr, &type, nullptr, &sz);
+    std::wstring out;
+    if (type == REG_SZ && sz >= sizeof(wchar_t)) {
+        std::vector<wchar_t> b(sz / sizeof(wchar_t) + 1, 0);
+        if (RegQueryValueExW(k, name, nullptr, &type, (BYTE*)b.data(), &sz) == ERROR_SUCCESS)
+            out = b.data();
+    }
+    RegCloseKey(k); return out;
+}
+static void reg_del_value(HKEY root, const wchar_t* sub, const wchar_t* name) {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(root, sub, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegDeleteValueW(k, name); RegCloseKey(k);
+    }
+}
+static void reg_del_key(HKEY root, const wchar_t* sub) { RegDeleteKeyW(root, sub); }
+
+// ---------------------------------------------------------------------------
+static bool extract_resource(int id, const std::wstring& dest) {
+    HRSRC h = FindResourceW(gInst, MAKEINTRESOURCEW(id), RT_RCDATA);
+    if (!h) return false;
+    HGLOBAL hg = LoadResource(gInst, h);
+    if (!hg) return false;
+    void* p = LockResource(hg);
+    DWORD n = SizeofResource(gInst, h);
+    if (!p || !n) return false;
+    HANDLE f = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0; BOOL ok = WriteFile(f, p, n, &written, nullptr);
+    CloseHandle(f);
+    return ok && written == n;
+}
+static bool create_shortcut(const std::wstring& lnk, const std::wstring& target,
+                            const std::wstring& desc) {
+    IShellLinkW* sl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&sl))) return false;
+    sl->SetPath(target.c_str());
+    sl->SetWorkingDirectory(parent_of(target).c_str());
+    sl->SetDescription(desc.c_str());
+    sl->SetIconLocation(target.c_str(), 0);
+    IPersistFile* pf = nullptr;
+    bool ok = SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf));
+    if (ok) { ok = SUCCEEDED(pf->Save(lnk.c_str(), TRUE)); pf->Release(); }
+    sl->Release();
+    return ok;
+}
+static bool checked(int id) {
+    return SendMessageW(GetDlgItem(gDlg, id), BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+static std::wstring dlg_text(int id) {
+    HWND c = GetDlgItem(gDlg, id);
+    int n = GetWindowTextLengthW(c);
+    std::wstring s(n + 1, L'\0');
+    GetWindowTextW(c, s.data(), n + 1); s.resize(n);
+    return s;
+}
+static void set_status(const std::wstring& s) { gStatus = s; InvalidateRect(gDlg, nullptr, FALSE); }
+
+// ---------------------------------------------------------------------------
+static bool do_install() {
+    gDir = dlg_text(IDC_DIR_EDIT);
+    // strip trailing spaces / quotes
+    while (!gDir.empty() && (gDir.back() == L' ' || gDir.back() == L'"')) gDir.pop_back();
+    if (gDir.empty()) gDir = default_dir();
+    ensure_dir(gDir);
+
+    std::wstring mainExe = join(gDir, L"XiaoUDesk.exe");
+    std::wstring iconFile = join(gDir, L"XiaoUDesk.ico");
+    std::wstring uninstaller = join(gDir, L"uninstall.exe");
+
+    set_status(L"正在释放程序文件…");
+    if (!extract_resource(IDR_PAYLOAD, mainExe)) { set_status(L"释放主程序失败"); return false; }
+    extract_resource(IDR_APPICON, iconFile);
+
+    // copy this setup as the uninstaller
+    if (!iequals(exe_path(), uninstaller))
+        CopyFileW(exe_path().c_str(), uninstaller.c_str(), FALSE);
+
+    set_status(L"正在创建快捷方式…");
+    std::wstring desc = std::wstring(APP_NAME) + L" · 小U桌面";
+    if (checked(IDC_DESKTOP)) {
+        std::wstring d = known_path(FOLDERID_Desktop);
+        if (!d.empty()) create_shortcut(join(d, L"XiaoU Desk.lnk"), mainExe, desc);
+    }
+    if (checked(IDC_STARTMENU)) {
+        std::wstring d = known_path(FOLDERID_Programs);
+        if (!d.empty()) {
+            ensure_dir(d);
+            create_shortcut(join(d, L"XiaoU Desk.lnk"), mainExe, desc);
+        }
+    }
+
+    set_status(L"正在写入卸载信息…");
+    reg_set_str(HKEY_CURRENT_USER, UNINST_KEY, L"DisplayName", APP_NAME);
+    reg_set_str(HKEY_CURRENT_USER, UNINST_KEY, L"DisplayVersion", APP_VER);
+    reg_set_str(HKEY_CURRENT_USER, UNINST_KEY, L"Publisher", PUBLISHER);
+    reg_set_str(HKEY_CURRENT_USER, UNINST_KEY, L"DisplayIcon", mainExe + L",0");
+    reg_set_str(HKEY_CURRENT_USER, UNINST_KEY, L"InstallLocation", gDir);
+    reg_set_str(HKEY_CURRENT_USER, UNINST_KEY, L"UninstallString",
+                L"\"" + uninstaller + L"\" /uninstall");
+    reg_set_str(HKEY_CURRENT_USER, UNINST_KEY, L"HelpLink",
+                L"https://github.com/XiaoUL/XiaoU-Desk");
+    reg_set_str(HKEY_CURRENT_USER, UNINST_KEY, L"URLInfoAbout",
+                L"https://github.com/XiaoUL/XiaoU-Desk");
+    reg_set_dword(HKEY_CURRENT_USER, UNINST_KEY, L"NoModify", 1);
+    reg_set_dword(HKEY_CURRENT_USER, UNINST_KEY, L"NoRepair", 1);
+    DWORD kb = 0;
+    // real size on disk
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (GetFileAttributesExW(mainExe.c_str(), GetFileExInfoStandard, &fa))
+        kb = (DWORD)((fa.nFileSizeHigh * (MAXDWORD + 1.0) + fa.nFileSizeLow) / 1024);
+    reg_set_dword(HKEY_CURRENT_USER, UNINST_KEY, L"EstimatedSize", kb);
+
+    if (checked(IDC_AUTOSTART))
+        reg_set_str(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, L"\"" + mainExe + L"\"");
+
+    return true;
+}
+
+static void delete_tree_files(const std::wstring& dir) {
+    std::wstring pat = join(dir, L"*");
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring p = join(dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                delete_tree_files(p); RemoveDirectoryW(p.c_str());
+            } else DeleteFileW(p.c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+}
+
+static void do_uninstall_clean(const std::wstring& dir) {
+    if (MessageBoxW(nullptr,
+        L"确定要卸载 XiaoU Desk 吗？\n\n程序文件与快捷方式会被移除，桌面布局配置会保留。",
+        L"XiaoU Desk 卸载", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+
+    // stop a running instance politely (close its windows), do not kill Explorer
+    HWND w = FindWindowExW(nullptr, nullptr, L"DesktopButlerNativeMain", nullptr);
+    if (w) PostMessageW(w, WM_CLOSE, 0, 0);
+
+    std::wstring desk = known_path(FOLDERID_Desktop);
+    std::wstring prog = known_path(FOLDERID_Programs);
+    if (!desk.empty()) DeleteFileW(join(desk, L"XiaoU Desk.lnk").c_str());
+    if (!prog.empty()) DeleteFileW(join(prog, L"XiaoU Desk.lnk").c_str());
+    reg_del_value(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
+    reg_del_key(HKEY_CURRENT_USER, UNINST_KEY);
+    delete_tree_files(dir);
+    RemoveDirectoryW(dir.c_str());
+
+    MessageBoxW(nullptr,
+        L"XiaoU Desk 已卸载。\n\n桌面布局配置保留在 %APPDATA%\\DesktopButler-Native\\，\n如需一并清除可手动删除该文件夹。",
+        L"卸载完成", MB_OK | MB_ICONINFORMATION);
+}
+
+// ---------------------------------------------------------------------------
+// GDI+ painting (banner + background + status), standard controls on top
+static const int W = 540, H = 400;
+
+static void rounded(Gdiplus::GraphicsPath& p, Gdiplus::REAL x, Gdiplus::REAL y,
+                    Gdiplus::REAL w, Gdiplus::REAL h, Gdiplus::REAL r) {
+    using namespace Gdiplus;
+    p.AddArc(x, y, 2*r, 2*r, 180, 90);
+    p.AddArc(x+w-2*r, y, 2*r, 2*r, 270, 90);
+    p.AddArc(x+w-2*r, y+h-2*r, 2*r, 2*r, 0, 90);
+    p.AddArc(x, y+h-2*r, 2*r, 2*r, 90, 90);
+    p.CloseFigure();
+}
+
+static void paint(HDC hdc) {
+    using namespace Gdiplus;
+    Graphics g(hdc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+    SolidBrush bg(Color(255, 246, 248, 252));
+    g.FillRectangle(&bg, 0, 0, W, H);
+
+    // banner
+    LinearGradientBrush ban(Point(0, 0), Point(W, 118),
+                            Color(255, 47, 123, 246), Color(255, 139, 63, 214));
+    g.FillRectangle(&ban, 0, 0, W, 118);
+    // soft glow
+    SolidBrush glow(Color(38, 255, 255, 255));
+    GraphicsPath gp; rounded(gp, -60, -70, 260, 200, 100); g.FillPath(&glow, &gp);
+
+    // logo from embedded icon
+    HICON hi = (HICON)LoadImageW(gInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+                                56, 56, LR_DEFAULTCOLOR);
+    if (hi) {
+        Bitmap* bmp = Bitmap::FromHICON(hi);
+        if (bmp) { g.DrawImage(bmp, Rect(28, 30, 56, 56)); delete bmp; }
+        DestroyIcon(hi);
+    }
+    Font f1(L"Microsoft YaHei UI", 20.0f, FontStyleBold, UnitPixel);
+    Font f2(L"Microsoft YaHei UI", 10.0f, FontStyleRegular, UnitPixel);
+    SolidBrush white(Color(255, 255, 255, 255));
+    SolidBrush pale(Color(220, 235, 245, 255));
+    g.DrawString(L"XiaoU Desk", -1, &f1, PointF(100, 30), &white);
+    g.DrawString(L"\u5c0fU\u684c\u9762  \u00b7  v1.0.0  \u00b7  by XiaoU Studio",
+                  -1, &f2, PointF(102, 62), &pale);
+
+    Font fs(L"Microsoft YaHei UI", 10.0f, FontStyleRegular, UnitPixel);
+    SolidBrush txt(Color(255, 30, 41, 59));
+    SolidBrush sub(Color(255, 120, 132, 150));
+    SolidBrush accent(Color(255, 76, 110, 235));
+
+    if (gStage == 2) {
+        SolidBrush okbg(Color(255, 232, 248, 240));
+        GraphicsPath card; rounded(card, 28, 150, W-56, 140, 12);
+        g.FillPath(&okbg, &card);
+        Font fbig(L"Microsoft YaHei UI", 16.0f, FontStyleBold, UnitPixel);
+        g.DrawString(L"\u2714  \u5b89\u88c5\u5b8c\u6210", -1, &fbig, PointF(48, 172), &txt);
+        Font fn(L"Microsoft YaHei UI", 10.5f, FontStyleRegular, UnitPixel);
+        g.DrawString(L"\u7a0b\u5e8f\u5df2\u5b89\u88c5\u5230\uff1a", -1, &fn, PointF(48, 212), &sub);
+        g.DrawString(gDir.c_str(), -1, &fn, PointF(48, 234), &txt);
+        Font f3(L"Microsoft YaHei UI", 9.5f, FontStyleRegular, UnitPixel);
+        g.DrawString(L"\u53ef\u5728\u5f00\u59cb\u83dc\u5355\u3001\u63a7\u5236\u9762\u677f\u7684\u201c\u5378\u8f7d\u7a0b\u5e8f\u201d\u4e2d\u5378\u8f7d\u3002",
+                     -1, &f3, PointF(48, 262), &sub);
+    } else {
+        // section labels
+        Font fl(L"Microsoft YaHei UI", 10.5f, FontStyleBold, UnitPixel);
+        g.FillRectangle(&accent, 28, 140, 3, 15);
+        g.DrawString(L"\u5b89\u88c5\u4f4d\u7f6e", -1, &fl, PointF(38, 137), &txt);
+        g.FillRectangle(&accent, 28, 224, 3, 15);
+        g.DrawString(L"\u9009\u9879", -1, &fl, PointF(38, 221), &txt);
+        if (!gStatus.empty())
+            g.DrawString(gStatus.c_str(), -1, &fs, PointF(30, 322), &sub);
+        Font f4(L"Microsoft YaHei UI", 9.0f, FontStyleRegular, UnitPixel);
+        g.DrawString(L"MIT License  \u00b7  \u514d\u8d39\u5f00\u6e90  \u00b7  \u65e0\u5e7f\u544a\u3001\u65e0\u6346\u7ed1\u3001\u4e0d\u4e0a\u4f20\u6570\u636e",
+                     -1, &f4, PointF(30, 372), &sub);
+    }
+}
+
+static HWND ctl(const wchar_t* cls, const wchar_t* text, DWORD style,
+                int x, int y, int w, int h, int id) {
+    return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                           x, y, w, h, gDlg, (HMENU)(INT_PTR)id, gInst, nullptr);
+}
+
+static void build_controls() {
+    HFONT hf = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    auto font = [&](HWND c) { SendMessageW(c, WM_SETFONT, (WPARAM)hf, TRUE); };
+
+    HWND e = ctl(L"EDIT", gDir.c_str(), WS_BORDER | ES_AUTOHSCROLL,
+                 28, 166, 400, 26, IDC_DIR_EDIT);
+    font(e);
+    SendMessageW(e, EM_LIMITTEXT, 512, 0);
+    HWND br = ctl(L"BUTTON", L"\u6d4f\u89c8\u2026", BS_PUSHBUTTON,
+                  438, 166, 74, 26, IDC_BROWSE); font(br);
+
+    HWND c1 = ctl(L"BUTTON", L"\u521b\u5efa\u684c\u9762\u5feb\u6377\u65b9\u5f0f", BS_AUTOCHECKBOX,
+                  28, 250, 230, 24, IDC_DESKTOP); font(c1);
+    HWND c2 = ctl(L"BUTTON", L"\u6dfb\u52a0\u5230\u5f00\u59cb\u83dc\u5355", BS_AUTOCHECKBOX,
+                  270, 250, 240, 24, IDC_STARTMENU); font(c2);
+    HWND c3 = ctl(L"BUTTON", L"\u5f00\u673a\u81ea\u52a8\u542f\u52a8", BS_AUTOCHECKBOX,
+                  28, 280, 230, 24, IDC_AUTOSTART); font(c3);
+    SendMessageW(c1, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(c2, BM_SETCHECK, BST_CHECKED, 0);
+
+    HWND ins = ctl(L"BUTTON", L"\u7acb\u5373\u5b89\u88c5", BS_PUSHBUTTON,
+                   330, 336, 100, 32, IDC_INSTALL); font(ins);
+    HWND can = ctl(L"BUTTON", L"\u53d6\u6d88", BS_PUSHBUTTON,
+                   440, 336, 72, 32, IDC_CANCEL); font(can);
+    // hidden until done
+    HWND lch = ctl(L"BUTTON", L"\u7acb\u5373\u542f\u52a8", BS_PUSHBUTTON,
+                   330, 336, 100, 32, IDC_LAUNCH); font(lch);
+    ShowWindow(lch, SW_HIDE);
+}
+
+static void show_stage(int st) {
+    gStage = st;
+    int ids[] = { IDC_DIR_EDIT, IDC_BROWSE, IDC_DESKTOP, IDC_STARTMENU,
+                  IDC_AUTOSTART, IDC_INSTALL, IDC_CANCEL, IDC_LAUNCH };
+    for (int id : ids) ShowWindow(GetDlgItem(gDlg, id), SW_HIDE);
+    if (st == 0) {
+        for (int id : { IDC_DIR_EDIT, IDC_BROWSE, IDC_DESKTOP, IDC_STARTMENU,
+                        IDC_AUTOSTART, IDC_INSTALL, IDC_CANCEL })
+            ShowWindow(GetDlgItem(gDlg, id), SW_SHOW);
+    } else if (st == 2) {
+        ShowWindow(GetDlgItem(gDlg, IDC_LAUNCH), SW_SHOW);
+        ShowWindow(GetDlgItem(gDlg, IDC_CANCEL), SW_SHOW);
+        SetWindowTextW(GetDlgItem(gDlg, IDC_CANCEL), L"\u5b8c\u6210");
+    }
+    InvalidateRect(gDlg, nullptr, TRUE);
+}
+
+static LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
+        // double buffer
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bm = CreateCompatibleBitmap(dc, W, H);
+        HGDIOBJ old = SelectObject(mem, bm);
+        paint(mem);
+        BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old); DeleteObject(bm); DeleteDC(mem);
+        EndPaint(hwnd, &ps); return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC dc = (HDC)wp;
+        SetBkColor(dc, RGB(246, 248, 252)); SetBkMode(dc, OPAQUE);
+        SetTextColor(dc, RGB(30, 41, 59));
+        static HBRUSH br = CreateSolidBrush(RGB(246, 248, 252));
+        return (LRESULT)br;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp; SetBkColor(dc, RGB(255, 255, 255)); SetBkMode(dc, OPAQUE);
+        SetTextColor(dc, RGB(30, 41, 59));
+        static HBRUSH eb = CreateSolidBrush(RGB(255, 255, 255));
+        return (LRESULT)eb;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDC_BROWSE: {
+            wchar_t path[MAX_PATH] = {0};
+            BROWSEINFOW bi{}; bi.hwndOwner = hwnd;
+            bi.lpszTitle = L"\u9009\u62e9\u5b89\u88c5\u6587\u4ef6\u5939";
+            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+            LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+            if (pidl) {
+                if (SHGetPathFromIDListW(pidl, path))
+                    SetWindowTextW(GetDlgItem(hwnd, IDC_DIR_EDIT), path);
+                CoTaskMemFree(pidl);
+            }
+            return 0;
+        }
+        case IDC_CANCEL:
+            if (gStage == 2) { /* done */ }
+            DestroyWindow(hwnd); return 0;
+        case IDC_INSTALL: {
+            show_stage(1);
+            set_status(L"\u6b63\u5728\u5b89\u88c5\u2026");
+            bool ok = do_install();
+            if (ok) { show_stage(2); }
+            else { show_stage(0); set_status(L"\u5b89\u88c5\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u76ee\u5f55\u6743\u9650\u540e\u91cd\u8bd5"); }
+            return 0;
+        }
+        case IDC_LAUNCH: {
+            std::wstring exe = join(gDir, L"XiaoUDesk.exe");
+            ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, gDir.c_str(), SW_SHOWNORMAL);
+            DestroyWindow(hwnd); return 0;
+        }
+        }
+        return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int run_setup() {
+    WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = Proc;
+    wc.hInstance = gInst; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = (HICON)LoadImageW(gInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+                                  0, 0, LR_DEFAULTCOLOR | LR_DEFAULTSIZE);
+    wc.lpszClassName = L"XiaoUDeskSetupWnd";
+    RegisterClassExW(&wc);
+
+    gDir = default_dir();
+    RECT adj{ 0, 0, W, H };
+    AdjustWindowRectEx(&adj, WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE, FALSE,
+                       WS_EX_DLGMODALFRAME);
+    int tw = adj.right - adj.left, th = adj.bottom - adj.top;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    gDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"XiaoUDeskSetupWnd",
+        L"XiaoU Desk \u5b89\u88c5\u7a0b\u5e8f",
+        WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE,
+        (sw - tw) / 2, (sh - th) / 2, tw, th, nullptr, nullptr, gInst, nullptr);
+    if (!gDlg) return 1;
+    build_controls();
+    ShowWindow(gDlg, SW_SHOW); SetForegroundWindow(gDlg);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(gDlg, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    return 0;
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmd, int) {
+    gInst = hInst;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    InitCommonControls();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    Gdiplus::GdiplusStartupInput gsi; Gdiplus::GdiplusStartup(&gGdiToken, &gsi, nullptr);
+
+    std::wstring args = cmd ? cmd : L"";
+    std::transform(args.begin(), args.end(), args.begin(), ::towlower);
+
+    int rc = 0;
+    if (args.find(L"/uninstall-clean") != std::wstring::npos) {
+        // /uninstall-clean "<dir>" : this copy lives in %TEMP%, safe to delete install dir
+        std::wstring dir = reg_get_str(HKEY_CURRENT_USER, UNINST_KEY, L"InstallLocation");
+        if (!dir.empty()) do_uninstall_clean(dir);
+        MoveFileExW(exe_path().c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    } else if (args.find(L"/uninstall") != std::wstring::npos) {
+        // relaunch a copy from %TEMP% so the install dir can be removed
+        std::wstring dir = reg_get_str(HKEY_CURRENT_USER, UNINST_KEY, L"InstallLocation");
+        if (dir.empty()) dir = parent_of(exe_path());
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+        std::wstring copy = join(tmp, L"XiaoUDesk-Uninstaller.exe");
+        CopyFileW(exe_path().c_str(), copy.c_str(), FALSE);
+        std::wstring cl = L"\"" + copy + L"\" /uninstall-clean";
+        STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> buf(cl.begin(), cl.end()); buf.push_back(0);
+        CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                      nullptr, &si, &pi);
+        if (pi.hThread) CloseHandle(pi.hThread);
+        if (pi.hProcess) CloseHandle(pi.hProcess);
+    } else {
+        rc = run_setup();
+    }
+    Gdiplus::GdiplusShutdown(gGdiToken);
+    CoUninitialize();
+    return rc;
+}
