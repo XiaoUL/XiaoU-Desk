@@ -68,6 +68,7 @@ struct Frame {
     bool dragActive = false;
     bool resizing = false;
     POINT resizeStart{};
+    POINT resizeStartScreen{};
     int startCols = 4;
     int startRows = 4;
     bool dropActive = false;
@@ -824,6 +825,11 @@ static void show_group_menu(HWND hwnd, int fi, POINT pt) {
     gMenuGroup = active_tab_group(fr);
 
     HMENU menu = CreatePopupMenu();
+    // Empty-space right click starts with the real desktop shell menu, so it
+    // behaves like Explorer's desktop (New / View / Refresh / Paste / ...).
+    gShell.release();
+    bool shell = desk::build_desktop_menu(menu, IDM_SHELL_BASE, gShell);
+    if (shell) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_ADD, L"＋ 添加图标…");
     AppendMenuW(menu, MF_STRING, IDM_ARRANGE, L"自动排列图标(D)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -861,6 +867,7 @@ static void show_group_menu(HWND hwnd, int fi, POINT pt) {
     TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
                      pt.x, pt.y, gMain, nullptr);
     DestroyMenu(menu);
+    gShell.release();
 }
 
 // "分配 ▾" picker on the tab strip: choose which group/frame to assign to.
@@ -1358,9 +1365,11 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (fr.collapsed || gi < 0) return 0;
         int bw = fs.cx - ui::SHADOW, bh = fs.cy - ui::SHADOW;
-        if (local.x >= bw - 20 && local.y >= bh - 20) {
+        int gripHit = std::max(26, ui::CELL_W / 3);   // zoom-aware grab area
+        if (local.x >= bw - gripHit && local.y >= bh - gripHit) {
             f->resizing = true;
             f->resizeStart = local;
+            f->resizeStartScreen = local; ClientToScreen(hwnd, &f->resizeStartScreen);
             f->startCols = fr.cols;
             f->startRows = fr.rows;
             SetCapture(hwnd);
@@ -1408,18 +1417,30 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (f->resizing) {
-            int dx = local.x - f->resizeStart.x;
-            int dy = local.y - f->resizeStart.y;
-            // Never let the frame grow past the screen edges (its top-left is
-            // fixed, so growing rows/cols only extends down/right).
+            // Use absolute cursor deltas: sliding the frame to stay on screen
+            // must not feed back into the resize calculation.
+            POINT cur = local; ClientToScreen(hwnd, &cur);
+            int dx = cur.x - f->resizeStartScreen.x;
+            int dy = cur.y - f->resizeStartScreen.y;
             int sw = (int)GetSystemMetrics(SM_CXSCREEN);
             int sh = (int)GetSystemMetrics(SM_CYSCREEN);
             int overhead = ui::content_top(tabCount) + ui::PAD_Y + ui::PAD_BOTTOM + ui::SHADOW;
-            int maxCols = std::clamp((sw - fr.x - ui::PAD_X * 2 - ui::SHADOW) / ui::CELL_W, 1, 10);
-            int maxRows = std::clamp((sh - fr.y - overhead) / ui::CELL_H, 1, 12);
-            int cols = std::clamp(f->startCols + (dx + ui::CELL_W / 2) / ui::CELL_W, 1, maxCols);
-            int rows = std::clamp(f->startRows + (dy + ui::CELL_H / 2) / ui::CELL_H, 1, maxRows);
-            if (cols != fr.cols || rows != fr.rows) {
+            int cols = std::clamp(f->startCols + (dx + ui::CELL_W / 2) / ui::CELL_W, 1, 10);
+            int rows = std::clamp(f->startRows + (dy + ui::CELL_H / 2) / ui::CELL_H, 1, 12);
+            int fw = ui::frame_width(cols);
+            int fh = ui::frame_height(rows, tabCount);
+            if (fw > sw) { cols = std::max(1, (sw - ui::PAD_X * 2 - ui::SHADOW) / ui::CELL_W); fw = ui::frame_width(cols); }
+            if (fh > sh) { rows = std::max(1, (sh - overhead) / ui::CELL_H); fh = ui::frame_height(rows, tabCount); }
+            // Keep the whole frame visible: slide it up/left instead of
+            // refusing to grow when it is anchored near a screen edge.
+            int nx = fr.x, ny = fr.y;
+            if (nx + fw > sw) nx = sw - fw;
+            if (ny + fh > sh) ny = sh - fh;
+            if (nx < 0) nx = 0;
+            if (ny < 0) ny = 0;
+            bool moved = (nx != fr.x || ny != fr.y);
+            fr.x = nx; fr.y = ny;
+            if (cols != fr.cols || rows != fr.rows || moved) {
                 fr.cols = cols; fr.rows = rows;
                 if (gi >= 0) auto_layout(gCfg.groups[gi], fr);
                 position_frame(*f);
@@ -1769,34 +1790,52 @@ static void apply_settings_global() {
 // Walk down the Z-order from a frame to the desktop shell. If any visible
 // window belonging to another application is met on the way, the frame is
 // floating above an app and must be pushed back down to the desktop layer.
-static bool frame_above_apps(HWND frame, HWND shell) {
+static bool is_desktop_chrome(HWND h) {
+    wchar_t cls[64]{};
+    GetClassNameW(h, cls, 64);
+    return wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+           wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+// The desktop icon list (SHELLDLL_DefView) is hosted by Progman OR by a
+// WorkerW (wallpaper engines / multi-monitor setups). GetShellWindow() only
+// returns Progman, so anchoring there can put frames UNDER the WorkerW that
+// owns the icon view -- explorer then eats every click, right-click and drop.
+static HWND desktop_anchor() {
+    HWND prog = GetShellWindow();
+    HWND w = nullptr;
+    while ((w = FindWindowExW(nullptr, w, L"WorkerW", nullptr)) != nullptr)
+        if (FindWindowExW(w, nullptr, L"SHELLDLL_DefView", nullptr)) return w;
+    if (prog && FindWindowExW(prog, nullptr, L"SHELLDLL_DefView", nullptr)) return prog;
+    return prog;
+}
+
+// Healthy state: walking DOWN the Z-order from a frame reaches the desktop
+// anchor without meeting another app (frames live above the desktop icon layer,
+// below every app). Anything else means the frame is either covering an app or
+// buried under explorer's icon view (input swallowed).
+static bool frame_needs_fix(HWND frame, HWND anchor) {
     HWND h = frame;
     for (int i = 0; i < 256; ++i) {
-        h = GetWindow(h, GW_HWNDNEXT);   // next lower window in Z-order
-        if (!h) return false;
-        if (h == shell) return false;        // desktop reached: frame is at the bottom layer
-        if (!IsWindowVisible(h)) continue;
-        wchar_t cls[64]{};
-        GetClassNameW(h, cls, 64);
-        // Desktop / shell chrome belongs to explorer, not to an app window.
-        if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
-            wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0)
-            continue;
+        h = GetWindow(h, GW_HWNDNEXT);   // next lower window
+        if (!h) return true;              // anchor is above us -> under the desktop
+        if (h == anchor) return false;   // reached the desktop layer cleanly
+        if (!IsWindowVisible(h) || is_desktop_chrome(h)) continue;
         DWORD pid = 0;
         GetWindowThreadProcessId(h, &pid);
-        if (pid != GetCurrentProcessId()) return true;
+        if (pid != GetCurrentProcessId()) return true;  // app below the frame
     }
     return false;
 }
 
 static void enforce_desktop_zorder() {
     if (!gCfg.settings.desktop_only || gPureMode || gDraggingWindow) return;
-    HWND shell = GetShellWindow();
-    if (!shell) return;
+    HWND anchor = desktop_anchor();
+    if (!anchor) return;
     for (auto& f : gFrames) {
         if (!f.hwnd || !IsWindow(f.hwnd)) continue;
-        if (!frame_above_apps(f.hwnd, shell)) continue;
-        SetWindowPos(f.hwnd, shell, 0, 0, 0, 0,
+        if (!frame_needs_fix(f.hwnd, anchor)) continue;
+        SetWindowPos(f.hwnd, anchor, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }

@@ -416,6 +416,24 @@ bool build_shell_menu(HMENU menu, const std::wstring& path, UINT base, ShellMenu
     return true;
 }
 
+bool build_desktop_menu(HMENU menu, UINT base, ShellMenu& out) {
+    out = ShellMenu{};
+    out.base = base;
+    IShellFolder* desktop = nullptr;
+    if (FAILED(SHGetDesktopFolder(&desktop)) || !desktop) return false;
+    IContextMenu* cm = nullptr;
+    HRESULT hr = desktop->CreateViewObject(nullptr, IID_IContextMenu, (void**)&cm);
+    desktop->Release();
+    if (FAILED(hr) || !cm) return false;
+    hr = cm->QueryContextMenu(menu, 0, base, base + 1000, CMF_NORMAL | CMF_EXPLORE);
+    if (FAILED(hr)) { cm->Release(); return false; }
+    IContextMenu3* c3 = nullptr;
+    if (SUCCEEDED(cm->QueryInterface(IID_IContextMenu3, (void**)&c3)) && c3) out.cm3 = c3;
+    else out.cm3 = cm;
+    out.cm = cm;
+    return true;
+}
+
 HICON small_icon_for(const std::wstring& path) {
     SHFILEINFOW sfi{};
     if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON))

@@ -56,6 +56,8 @@ struct ShellMenu {
 };
 
 bool build_shell_menu(HMENU menu, const std::wstring& path, UINT base, ShellMenu& out);
+// Desktop/folder-background shell menu ("New", "View", "Refresh", "Paste"...).
+bool build_desktop_menu(HMENU menu, UINT base, ShellMenu& out);
 
 // Small (16x16) system icon for a path, for menu bitmaps. Caller destroys.
 HICON small_icon_for(const std::wstring& path);

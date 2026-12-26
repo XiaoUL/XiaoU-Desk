@@ -84,7 +84,7 @@ void wrap_two_lines(Graphics& g, Font& f, const std::wstring& s, float maxW,
 
 int tab_width(int bw, int tabCount) {
     if (tabCount <= 1) return 0;
-    int available = bw - PAD_X * 2 - TAB_ASSIGN_W - TAB_DETACH_W - TAB_BTN_GAP;
+    int available = bw - PAD_X * 2;   // tab strip no longer hosts action buttons
     int n = std::min(tabCount, 4);
     if (n < 1) n = 1;
     return std::max(S(48), available / n);
@@ -166,10 +166,8 @@ int title_button_at(int x, int y, int w) {
     int right = w - BTN_RIGHT;
     int collapseL = right - BTN_W;
     int settingsL = collapseL - BTN_GAP - BTN_W;
-    int addL = settingsL - BTN_GAP - BTN_W;
     if (x >= collapseL && x <= right) return BTN_COLLAPSE;
     if (x >= settingsL && x < collapseL) return BTN_SETTINGS;
-    if (x >= addL && x < settingsL) return BTN_ADD;
     return BTN_NONE;
 }
 
@@ -182,10 +180,6 @@ int tab_at(int x, int y, int w, int tabCount) {
     for (int i = 0; i < n; ++i) {
         if (x >= left + i * tw && x < left + (i + 1) * tw) return i;
     }
-    int assignL = bw - PAD_X - TAB_ASSIGN_W;
-    if (x >= assignL && x <= bw - PAD_X) return TAB_ASSIGN;
-    int detachL = assignL - TAB_BTN_GAP - TAB_DETACH_W;
-    if (x >= detachL && x < detachL + TAB_DETACH_W) return TAB_DETACH;
     return TAB_NONE;
 }
 
@@ -273,7 +267,7 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     SolidBrush marker(c(t.accent, 230));
     fill_rounded(g, PAD_X + 1, TITLE_H / 2 - S(8), S(4), S(16), S(2), marker);
     int titleL = PAD_X + S(13);
-    int btnL = bw - BTN_RIGHT - 3 * BTN_W - 2 * BTN_GAP;
+    int btnL = bw - BTN_RIGHT - 2 * BTN_W - BTN_GAP;
     RectF titleRect((REAL)titleL, SR(3), (REAL)std::max(S(40), btnL - titleL - S(8)), (REAL)(TITLE_H - S(6)));
     g.DrawString(title.c_str(), (int)title.size(), &titleFont, titleRect, &sf, &textBrush);
 
@@ -281,10 +275,9 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     sf.SetAlignment(StringAlignmentCenter);
     int right = bw - BTN_RIGHT;
     struct Btn { int x; const wchar_t* s; };
-    Btn btns[3] = {
-        { right - 3 * BTN_W - 2 * BTN_GAP, L"＋" },
-        { right - 2 * BTN_W - BTN_GAP,     L"⚙" },
-        { right - BTN_W,                   collapsed ? L"▾" : L"▴" },
+    Btn btns[2] = {
+        { right - 2 * BTN_W - BTN_GAP, L"⚙" },
+        { right - BTN_W,               collapsed ? L"▾" : L"▴" },
     };
     for (const Btn& b : btns) {
         SolidBrush bb(Color(t.dark ? 26 : 40, 255, 255, 255));
@@ -316,20 +309,7 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
                 RectF((REAL)(x + S(2)), (REAL)y, (REAL)(tw - S(4)), (REAL)(th - S(2))), &sf,
                 tl.active ? &textBrush : &subBrush);
         }
-        int ax = bw - PAD_X - TAB_ASSIGN_W;
-        int dx = ax - TAB_BTN_GAP - TAB_DETACH_W;
-        SolidBrush db(tabBtnHover == 1 ? Color(60, 255, 255, 255)
-                                      : Color(t.dark ? 22 : 30, 255, 255, 255));
-        fill_rounded(g, dx, TITLE_H + S(4), TAB_DETACH_W, TAB_H - S(8), S(7), db);
-        g.DrawString(L"拆出", 2, &tabFont,
-            RectF((REAL)dx, (REAL)(TITLE_H + S(4)), (REAL)TAB_DETACH_W, (REAL)(TAB_H - S(10))),
-            &sf, &subBrush);
-        SolidBrush ab(tabBtnHover == 2 ? Color(60, 255, 255, 255)
-                                      : Color(t.dark ? 22 : 30, 255, 255, 255));
-        fill_rounded(g, ax, TITLE_H + S(4), TAB_ASSIGN_W, TAB_H - S(8), S(7), ab);
-        g.DrawString(L"分配 ▾", 4, &tabFont,
-            RectF((REAL)ax, (REAL)(TITLE_H + S(4)), (REAL)TAB_ASSIGN_W, (REAL)(TAB_H - S(10))),
-            &sf, &subBrush);
+        (void)tabBtnHover;   // tab strip is purely navigational now
     }
 
     if (collapsed) return;
@@ -437,11 +417,14 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
         }
     }
 
-    // Resize grip
-    Pen grip(c(t.subtext, 150), 1.0f);
+    // Resize grip: a soft corner pad with three diagonal lines, easy to grab.
+    int gs = std::max(S(14), S(16));
+    SolidBrush pad(Color(t.dark ? 42 : 58, 255, 255, 255));
+    fill_rounded(g, bw - gs - S(3), bh - gs - S(3), gs, gs, S(5), pad);
+    Pen grip(c(t.subtext, 195), 1.2f);
     for (int i = 0; i < 3; ++i)
-        g.DrawLine(&grip, (REAL)(bw - S(13)), (REAL)(bh - S(6) - i * S(4)),
-                   (REAL)(bw - S(6) - i * S(4)), (REAL)(bh - S(13)));
+        g.DrawLine(&grip, (REAL)(bw - S(14)), (REAL)(bh - S(6) - i * S(4)),
+                   (REAL)(bw - S(6) - i * S(4)), (REAL)(bh - S(14)));
 }
 
 void draw_ghost(HDC hdc, int w, int h, HICON icon, const std::wstring& label,
