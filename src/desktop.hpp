@@ -15,7 +15,8 @@ namespace desk {
 std::wstring utf8_to_wide(const std::string& s);
 std::string wide_to_utf8(const std::wstring& s);
 
-// Real files on the desktop (user + public), sorted by name.
+// Real files and folders on the desktop (user + public), sorted by name.
+// Hidden/system shell entries and desktop.ini are skipped.
 std::vector<std::wstring> enum_desktop_files();
 
 // Short display label for a path (extension stripped).

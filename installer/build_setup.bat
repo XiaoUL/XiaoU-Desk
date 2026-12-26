@@ -25,7 +25,7 @@ windres -i installer\setup.rc -o installer\setup_res.o --include-dir=installer -
 if errorlevel 1 ( echo [ERROR] setup.rc failed & pause & exit /b 1 )
 g++ -std=c++17 -O2 -municode -mwindows -static -o XiaoUDesk-Setup.exe ^
     installer\setup.cpp src\xui.cpp installer\setup_res.o ^
-    -lgdiplus -lcomctl32 -lshell32 -lole32 -luuid -lshlwapi
+    -lgdiplus -lcomctl32 -lshell32 -lole32 -luuid -lshlwapi -lversion
 if errorlevel 1 ( echo [ERROR] setup compile failed & pause & exit /b 1 )
 
 echo.

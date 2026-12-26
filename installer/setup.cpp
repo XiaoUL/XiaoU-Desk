@@ -10,6 +10,7 @@
 #include <objbase.h>
 #include <commctrl.h>
 #include <gdiplus.h>
+#include <winver.h>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -31,7 +32,7 @@
 #define IDC_LAUNCH     1008
 
 static const wchar_t* APP_NAME  = L"XiaoU Desk";
-static const wchar_t* APP_VER   = L"1.2.4";
+static const wchar_t* APP_VER   = L"1.2.6";
 static const wchar_t* PUBLISHER = L"XiaoU Studio";
 static const wchar_t* UNINST_KEY =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XiaoU Desk";
@@ -45,6 +46,15 @@ static ULONG_PTR gGdiToken;
 static int  gStage = 0;          // 0 = options, 1 = installing, 2 = done
 static std::wstring gDir;
 static std::wstring gStatus;
+
+enum InstallState {
+    INSTALL_FRESH = 0,
+    INSTALL_UPGRADE,
+    INSTALL_SAME,
+    INSTALL_NEWER
+};
+static InstallState gState = INSTALL_FRESH;
+static std::wstring gInstalledVer;
 
 // ---------------------------------------------------------------------------
 static std::wstring exe_path() {
@@ -116,21 +126,163 @@ static void reg_del_value(HKEY root, const wchar_t* sub, const wchar_t* name) {
 }
 static void reg_del_key(HKEY root, const wchar_t* sub) { RegDeleteKeyW(root, sub); }
 
+static std::wstring file_version_of(const std::wstring& path) {
+    DWORD handle = 0;
+    DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
+    if (!size) return L"";
+    std::vector<BYTE> data(size);
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data())) return L"";
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(data.data(), L"\\", (LPVOID*)&fi, &len) || !fi ||
+        len < sizeof(VS_FIXEDFILEINFO)) return L"";
+    unsigned a = HIWORD(fi->dwFileVersionMS);
+    unsigned b = LOWORD(fi->dwFileVersionMS);
+    unsigned c = HIWORD(fi->dwFileVersionLS);
+    unsigned d = LOWORD(fi->dwFileVersionLS);
+    if (d == 0)
+        return std::to_wstring(a) + L"." + std::to_wstring(b) + L"." + std::to_wstring(c);
+    return std::to_wstring(a) + L"." + std::to_wstring(b) + L"." +
+           std::to_wstring(c) + L"." + std::to_wstring(d);
+}
+
+static void parse_version(const std::wstring& s, unsigned out[4]) {
+    for (int i = 0; i < 4; ++i) out[i] = 0;
+    int idx = 0;
+    unsigned cur = 0;
+    bool inNum = false;
+    for (wchar_t c : s) {
+        if (c >= L'0' && c <= L'9') {
+            cur = cur * 10 + (unsigned)(c - L'0');
+            inNum = true;
+        } else {
+            if (inNum) {
+                if (idx < 4) out[idx++] = cur;
+                cur = 0;
+                inNum = false;
+            }
+            if (idx >= 4) break;
+        }
+    }
+    if (inNum && idx < 4) out[idx++] = cur;
+}
+
+static int compare_versions(const std::wstring& a, const std::wstring& b) {
+    unsigned av[4], bv[4];
+    parse_version(a, av);
+    parse_version(b, bv);
+    for (int i = 0; i < 4; ++i) {
+        if (av[i] < bv[i]) return -1;
+        if (av[i] > bv[i]) return 1;
+    }
+    return 0;
+}
+
+// Read the installed app's own VERSIONINFO first (authoritative), then fall
+// back to the uninstall registry value. This also catches manual/portable copies
+// placed in the default install folder without an uninstall entry.
+static void detect_installation() {
+    std::wstring regDir = reg_get_str(HKEY_CURRENT_USER, UNINST_KEY, L"InstallLocation");
+    std::wstring regVer = reg_get_str(HKEY_CURRENT_USER, UNINST_KEY, L"DisplayVersion");
+    std::wstring dir = regDir.empty() ? default_dir() : regDir;
+    std::wstring exe = join(dir, L"XiaoUDesk.exe");
+    bool exeExists = GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES;
+    std::wstring ver = exeExists ? file_version_of(exe) : L"";
+    if (ver.empty()) ver = regVer;
+    bool found = exeExists || !regVer.empty() || !regDir.empty();
+
+    gInstalledVer = ver;
+    gState = found ? INSTALL_UPGRADE : INSTALL_FRESH;
+    gDir = found ? dir : default_dir();
+    // Without the actual installed exe we treat this as a repair/overwrite, not
+    // "already installed", so the user can restore a missing program file.
+    if (found && exeExists && !ver.empty()) {
+        int cmp = compare_versions(ver, APP_VER);
+        if (cmp < 0) gState = INSTALL_UPGRADE;
+        else if (cmp == 0) gState = INSTALL_SAME;
+        else gState = INSTALL_NEWER;
+    }
+
+    gStatus.clear();
+    if (gState == INSTALL_UPGRADE) {
+        gStatus = ver.empty()
+            ? std::wstring(L"检测到已安装程序，将覆盖安装到 v") + APP_VER
+            : std::wstring(L"检测到已安装 v") + ver + L"，将升级到 v" + APP_VER;
+    } else if (gState == INSTALL_SAME) {
+        gStatus = std::wstring(L"已经安装 v") + APP_VER + L"，无需重复安装";
+    } else if (gState == INSTALL_NEWER) {
+        gStatus = std::wstring(L"已安装更高版本 v") + ver + L"，当前安装包为 v" + APP_VER;
+    }
+}
+
+static bool app_is_running() {
+    return FindWindowW(L"DesktopButlerNativeMain", nullptr) != nullptr ||
+           FindWindowW(L"DesktopButlerNativeSettings", nullptr) != nullptr ||
+           FindWindowW(L"DesktopButlerNativeAdd", nullptr) != nullptr;
+}
+
+// The old version may not have the single-instance mutex, so use the app's
+// top-level window classes to close it gracefully before overwriting the exe.
+static bool close_running_app(HWND owner) {
+    HWND mainWnd = FindWindowW(L"DesktopButlerNativeMain", nullptr);
+    HWND settingsWnd = FindWindowW(L"DesktopButlerNativeSettings", nullptr);
+    HWND addWnd = FindWindowW(L"DesktopButlerNativeAdd", nullptr);
+    if (!mainWnd && !settingsWnd && !addWnd) return true;
+    int r = MessageBoxW(owner,
+        L"XiaoU Desk 正在运行。\n\n安装 / 升级前需要先关闭它。是否现在关闭并继续？",
+        L"XiaoU Desk 正在运行", MB_YESNO | MB_ICONQUESTION);
+    if (r != IDYES) return false;
+    DWORD pid = 0;
+    HWND anyWnd = mainWnd ? mainWnd : (settingsWnd ? settingsWnd : addWnd);
+    if (anyWnd) GetWindowThreadProcessId(anyWnd, &pid);
+    HANDLE proc = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+    if (addWnd) PostMessageW(addWnd, WM_CLOSE, 0, 0);
+    if (settingsWnd) PostMessageW(settingsWnd, WM_CLOSE, 0, 0);
+    if (mainWnd) PostMessageW(mainWnd, WM_CLOSE, 0, 0);
+    if (proc) {
+        DWORD wr = WaitForSingleObject(proc, 6000);
+        CloseHandle(proc);
+        if (wr == WAIT_OBJECT_0) {
+            Sleep(250);
+            return true;
+        }
+    }
+    for (int i = 0; i < 60; ++i) {
+        Sleep(100);
+        if (!app_is_running()) {
+            Sleep(250);
+            return true;
+        }
+    }
+    MessageBoxW(owner,
+        L"未能自动关闭正在运行的程序。\n\n请从系统托盘退出 XiaoU Desk 后再重试。",
+        L"无法继续", MB_OK | MB_ICONWARNING);
+    return false;
+}
+
 // ---------------------------------------------------------------------------
-static bool extract_resource(int id, const std::wstring& dest) {
+static bool extract_resource(int id, const std::wstring& dest, std::wstring* why = nullptr) {
     HRSRC h = FindResourceW(gInst, MAKEINTRESOURCEW(id), RT_RCDATA);
-    if (!h) return false;
+    if (!h) { if (why) *why = L"资源缺失"; return false; }
     HGLOBAL hg = LoadResource(gInst, h);
-    if (!hg) return false;
+    if (!hg) { if (why) *why = L"资源加载失败"; return false; }
     void* p = LockResource(hg);
     DWORD n = SizeofResource(gInst, h);
-    if (!p || !n) return false;
+    if (!p || !n) { if (why) *why = L"资源数据为空"; return false; }
     HANDLE f = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
+    if (f == INVALID_HANDLE_VALUE) {
+        if (why) *why = L"打开文件失败（错误 " + std::to_wstring(GetLastError()) + L"）";
+        return false;
+    }
     DWORD written = 0; BOOL ok = WriteFile(f, p, n, &written, nullptr);
+    DWORD wrErr = ok ? 0 : GetLastError();
     CloseHandle(f);
-    return ok && written == n;
+    if (!ok || written != n) {
+        if (why) *why = L"写入文件失败（错误 " + std::to_wstring(wrErr) + L"）";
+        return false;
+    }
+    return true;
 }
 static bool create_shortcut(const std::wstring& lnk, const std::wstring& target,
                             const std::wstring& desc, const std::wstring& args = L"") {
@@ -173,7 +325,11 @@ static bool do_install() {
     std::wstring uninstaller = join(gDir, L"uninstall.exe");
 
     set_status(L"正在释放程序文件…");
-    if (!extract_resource(IDR_PAYLOAD, mainExe)) { set_status(L"释放主程序失败"); return false; }
+    std::wstring why;
+    if (!extract_resource(IDR_PAYLOAD, mainExe, &why)) {
+        set_status(L"释放主程序失败：" + why);
+        return false;
+    }
     extract_resource(IDR_APPICON, iconFile);
 
     // copy this setup as the uninstaller
@@ -309,26 +465,60 @@ static void paint(HDC hdc) {
     SolidBrush white(Color(255, 255, 255, 255));
     SolidBrush pale(Color(220, 235, 245, 255));
     g.DrawString(L"XiaoU Desk", -1, &f1, PointF(100, 30), &white);
-    g.DrawString(L"\u5c0fU\u684c\u9762  \u00b7  v1.2.4  \u00b7  by XiaoU Studio",
-                  -1, &f2, PointF(102, 62), &pale);
+    std::wstring subtitle = L"小U桌面  ·  v";
+    subtitle += APP_VER;
+    subtitle += L"  ·  ";
+    if (gState == INSTALL_UPGRADE) {
+        if (gInstalledVer.empty()) {
+            subtitle += L"升级安装";
+        } else {
+            subtitle += L"从 v";
+            subtitle += gInstalledVer;
+            subtitle += L" 升级";
+        }
+    } else if (gState == INSTALL_SAME) {
+        subtitle += L"已经安装";
+    } else if (gState == INSTALL_NEWER) {
+        subtitle += L"已安装更高版本";
+    } else {
+        subtitle += L"by XiaoU Studio";
+    }
+    g.DrawString(subtitle.c_str(), -1, &f2, PointF(102, 62), &pale);
 
     Font fs(L"Microsoft YaHei UI", 10.0f, FontStyleRegular, UnitPixel);
     SolidBrush txt(Color(255, 30, 41, 59));
     SolidBrush sub(Color(255, 120, 132, 150));
     SolidBrush accent(Color(255, 76, 110, 235));
 
+    Font fn(L"Microsoft YaHei UI", 10.5f, FontStyleRegular, UnitPixel);
+    Font f3(L"Microsoft YaHei UI", 9.5f, FontStyleRegular, UnitPixel);
     if (gStage == 2) {
         SolidBrush okbg(Color(255, 232, 248, 240));
         GraphicsPath card; rounded(card, 28, 150, W-56, 140, 12);
         g.FillPath(&okbg, &card);
         Font fbig(L"Microsoft YaHei UI", 16.0f, FontStyleBold, UnitPixel);
-        g.DrawString(L"\u2714  \u5b89\u88c5\u5b8c\u6210", -1, &fbig, PointF(48, 172), &txt);
-        Font fn(L"Microsoft YaHei UI", 10.5f, FontStyleRegular, UnitPixel);
-        g.DrawString(L"\u7a0b\u5e8f\u5df2\u5b89\u88c5\u5230\uff1a", -1, &fn, PointF(48, 212), &sub);
+        g.DrawString(gState == INSTALL_UPGRADE ? L"✔  升级完成" : L"✔  安装完成",
+                     -1, &fbig, PointF(48, 172), &txt);
+        g.DrawString(L"程序已安装到：", -1, &fn, PointF(48, 212), &sub);
         g.DrawString(gDir.c_str(), -1, &fn, PointF(48, 234), &txt);
-        Font f3(L"Microsoft YaHei UI", 9.5f, FontStyleRegular, UnitPixel);
-        g.DrawString(L"\u53ef\u5728\u5f00\u59cb\u83dc\u5355\u3001\u63a7\u5236\u9762\u677f\u7684\u201c\u5378\u8f7d\u7a0b\u5e8f\u201d\u4e2d\u5378\u8f7d\u3002",
+        g.DrawString(L"可在开始菜单、控制面板的“卸载程序”中卸载。",
                      -1, &f3, PointF(48, 262), &sub);
+    } else if (gState == INSTALL_SAME || gState == INSTALL_NEWER) {
+        SolidBrush okbg(Color(255, 232, 248, 240));
+        GraphicsPath card; rounded(card, 28, 150, W-56, 150, 12);
+        g.FillPath(&okbg, &card);
+        Font fbig(L"Microsoft YaHei UI", 16.0f, FontStyleBold, UnitPixel);
+        g.DrawString(gState == INSTALL_SAME ? L"✔  已经安装" : L"已安装更高版本",
+                     -1, &fbig, PointF(48, 170), &txt);
+        std::wstring detail = gState == INSTALL_SAME
+            ? std::wstring(L"当前已经安装 v") + APP_VER + L"，无需重复安装。"
+            : std::wstring(L"当前已经安装 v") + gInstalledVer +
+              L"，安装包 v" + APP_VER + L" 不会覆盖更高版本。";
+        g.DrawString(detail.c_str(), -1, &fn, PointF(48, 206), &sub);
+        g.DrawString(L"安装位置：", -1, &fn, PointF(48, 232), &sub);
+        g.DrawString(gDir.c_str(), -1, &fn, PointF(48, 252), &txt);
+        g.DrawString(L"如需重新安装，请先卸载当前版本后再运行安装程序。",
+                     -1, &f3, PointF(48, 278), &sub);
     } else {
         // section labels
         Font fl(L"Microsoft YaHei UI", 10.5f, FontStyleBold, UnitPixel);
@@ -384,10 +574,12 @@ static void build_controls() {
 // Text + primary flag for each owner-draw button id.
 static const wchar_t* obtn_text(int id) {
     switch (id) {
-    case IDC_BROWSE: return L"\u6d4f\u89c8\u2026";
-    case IDC_INSTALL: return L"\u7acb\u5373\u5b89\u88c5";
-    case IDC_CANCEL:  return gStage == 2 ? L"\u5b8c\u6210" : L"\u53d6\u6d88";
-    case IDC_LAUNCH:  return L"\u7acb\u5373\u542f\u52a8";
+    case IDC_BROWSE: return L"浏览…";
+    case IDC_INSTALL: return gState == INSTALL_UPGRADE ? L"立即升级" : L"立即安装";
+    case IDC_CANCEL:
+        if (gStage == 2) return L"完成";
+        return (gState == INSTALL_SAME || gState == INSTALL_NEWER) ? L"关闭" : L"取消";
+    case IDC_LAUNCH: return L"启动软件";
     }
     return L"";
 }
@@ -401,9 +593,14 @@ static void show_stage(int st) {
                   IDC_AUTOSTART, IDC_INSTALL, IDC_CANCEL, IDC_LAUNCH };
     for (int id : ids) ShowWindow(GetDlgItem(gDlg, id), SW_HIDE);
     if (st == 0) {
-        for (int id : { IDC_DIR_EDIT, IDC_BROWSE, IDC_DESKTOP, IDC_STARTMENU,
-                        IDC_AUTOSTART, IDC_INSTALL, IDC_CANCEL })
-            ShowWindow(GetDlgItem(gDlg, id), SW_SHOW);
+        if (gState == INSTALL_SAME || gState == INSTALL_NEWER) {
+            ShowWindow(GetDlgItem(gDlg, IDC_LAUNCH), SW_SHOW);
+            ShowWindow(GetDlgItem(gDlg, IDC_CANCEL), SW_SHOW);
+        } else {
+            for (int id : { IDC_DIR_EDIT, IDC_BROWSE, IDC_DESKTOP, IDC_STARTMENU,
+                            IDC_AUTOSTART, IDC_INSTALL, IDC_CANCEL })
+                ShowWindow(GetDlgItem(gDlg, id), SW_SHOW);
+        }
     } else if (st == 2) {
         ShowWindow(GetDlgItem(gDlg, IDC_LAUNCH), SW_SHOW);
         ShowWindow(GetDlgItem(gDlg, IDC_CANCEL), SW_SHOW);
@@ -470,11 +667,19 @@ static LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (gStage == 2) { /* done */ }
             DestroyWindow(hwnd); return 0;
         case IDC_INSTALL: {
+            if (gState == INSTALL_SAME || gState == INSTALL_NEWER) return 0;
+            if (!close_running_app(hwnd)) return 0;
             show_stage(1);
-            set_status(L"\u6b63\u5728\u5b89\u88c5\u2026");
+            set_status(gState == INSTALL_UPGRADE ? L"正在升级…" : L"正在安装…");
             bool ok = do_install();
+            std::wstring failStatus = gStatus;
             if (ok) { show_stage(2); }
-            else { show_stage(0); set_status(L"\u5b89\u88c5\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u76ee\u5f55\u6743\u9650\u540e\u91cd\u8bd5"); }
+            else {
+                show_stage(0);
+                set_status(!failStatus.empty() ? failStatus : (gState == INSTALL_UPGRADE
+                    ? L"升级失败，请检查目录权限后重试"
+                    : L"安装失败，请检查目录权限后重试"));
+            }
             return 0;
         }
         case IDC_LAUNCH: {
@@ -497,18 +702,22 @@ static int run_setup() {
     wc.lpszClassName = L"XiaoUDeskSetupWnd";
     RegisterClassExW(&wc);
 
-    gDir = default_dir();
+    detect_installation();
+    const wchar_t* title = L"XiaoU Desk 安装程序";
+    if (gState == INSTALL_UPGRADE) title = L"XiaoU Desk 升级程序";
+    else if (gState == INSTALL_SAME || gState == INSTALL_NEWER) title = L"XiaoU Desk 已安装";
     RECT adj{ 0, 0, W, H };
     AdjustWindowRectEx(&adj, WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE, FALSE,
                        WS_EX_DLGMODALFRAME);
     int tw = adj.right - adj.left, th = adj.bottom - adj.top;
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
     gDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"XiaoUDeskSetupWnd",
-        L"XiaoU Desk \u5b89\u88c5\u7a0b\u5e8f",
+        title,
         WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE,
         (sw - tw) / 2, (sh - th) / 2, tw, th, nullptr, nullptr, gInst, nullptr);
     if (!gDlg) return 1;
     build_controls();
+    show_stage(0);
     ShowWindow(gDlg, SW_SHOW); SetForegroundWindow(gDlg);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
@@ -544,7 +753,7 @@ static void paint_uninstall(HDC hdc) {
     SolidBrush white(Color(255, 255, 255, 255));
     SolidBrush pale(Color(220, 235, 245, 255));
     g.DrawString(L"卸载 XiaoU Desk", -1, &f1, PointF(90, 28), &white);
-    g.DrawString(L"v1.2.4  ·  by XiaoU Studio", -1, &f2, PointF(92, 58), &pale);
+    g.DrawString(L"v1.2.6  ·  by XiaoU Studio", -1, &f2, PointF(92, 58), &pale);
 
     SolidBrush card(Color(255, 255, 255, 255));
     GraphicsPath cp; rounded(cp, 28, 122, UW - 56, 116, 12);

@@ -5,6 +5,9 @@
 #include <shlobj.h>
 #include <sstream>
 #include <cctype>
+#include <cwctype>
+#include <map>
+#include <set>
 #include <winhttp.h>
 
 static std::wstring s_config_dir() {
@@ -46,18 +49,77 @@ static std::wstring lower_wide(std::wstring s) {
     return s;
 }
 
+static std::wstring normalize_path(const std::wstring& p) {
+    if (p.empty()) return p;
+    wchar_t buf[32768]{};
+    DWORD n = GetFullPathNameW(p.c_str(), 32768, buf, nullptr);
+    if (n > 0 && n < 32768) return std::wstring(buf, n);
+    return p;
+}
+
+static std::wstring path_extension(const std::wstring& p) {
+    size_t slash = p.find_last_of(L"\\/");
+    size_t dot = p.rfind(L'.');
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) return L"";
+    return lower_wide(p.substr(dot + 1));
+}
+
+static bool launchable_extension(const std::wstring& ext) {
+    return ext == L"lnk" || ext == L"url" || ext == L"exe" || ext == L"bat" ||
+           ext == L"cmd" || ext == L"msi" || ext == L"com" || ext == L"appref-ms" ||
+           ext == L"scr";
+}
+
+static bool contains_keyword(const std::wstring& hay, const std::wstring& needle) {
+    if (needle.empty()) return false;
+    bool ascii_word = true;
+    for (wchar_t c : needle) {
+        if (c > 127 || !(std::iswalnum(c) || c == L' ')) {
+            ascii_word = false;
+            break;
+        }
+    }
+    if (!ascii_word) return hay.find(needle) != std::wstring::npos;
+    size_t pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::wstring::npos) {
+        bool left = pos == 0 || !std::iswalnum(hay[pos - 1]);
+        size_t end = pos + needle.size();
+        bool right = end >= hay.size() || !std::iswalnum(hay[end]);
+        if (left && right) return true;
+        ++pos;
+    }
+    return false;
+}
+
+int fallback_group_index(const AppConfig& cfg) {
+    for (size_t i = 0; i < cfg.groups.size(); ++i) {
+        const DeskGroup& g = cfg.groups[i];
+        if (g.keywords.empty() && g.extensions.empty() && !g.folders) return (int)i;
+    }
+    return cfg.groups.empty() ? -1 : (int)cfg.groups.size() - 1;
+}
+
 AppConfig default_config() {
     AppConfig c;
-    auto add = [&](const char* name, std::vector<std::string> kw) {
+    auto add = [&](const char* name, std::vector<std::string> kw,
+                   std::vector<std::string> exts, bool folders) {
         DeskGroup g;
         g.name = name;
         g.keywords = std::move(kw);
+        g.extensions = std::move(exts);
+        g.folders = folders;
         c.groups.push_back(std::move(g));
     };
+    add("聊天", {
+        "微信", "wechat", "企业微信", "wework", "qq", "tim", "钉钉", "dingtalk",
+        "飞书", "feishu", "lark", "腾讯会议", "wemeet", "zoom", "microsoft teams",
+        "slack", "discord", "telegram", "skype", "whatsapp", "line", "messenger",
+        "微博", "weibo", "小红书", "知乎", "zhihu", "贴吧", "陌陌", "探探",
+        "soul", "聊天", "社交", "通讯", "会议" }, {}, false);
     add("游戏", {
         "steam", "steamapps", "rungameid", "epic games", "epicgames", "battle.net",
         "battlenet", "暴雪", "战网", "origin", "uplay", "ubisoft connect", "育碧",
-        "gog galaxy", "wegame", "腾讯游戏", "网易游戏", "米哈游", "hoyoverse",
+        "gog galaxy", "wegame", "qq游戏", "腾讯游戏", "网易游戏", "米哈游", "hoyoverse",
         "riot", "英雄联盟", "league of legends", "无畏契约", "valorant", "原神",
         "genshin", "崩坏", "honkai", "绝区零", "王者荣耀", "和平精英", "pubg",
         "绝地求生", "永劫无间", "counter-strike", "csgo", "dota", "刀塔",
@@ -70,63 +132,31 @@ AppConfig default_config() {
         "resident evil", "拳皇", "街霸", "帝国时代", "age of empires", "红色警戒",
         "星际争霸", "starcraft", "暗黑破坏神", "diablo", "流放之路", "炉石传说",
         "hearthstone", "游戏", "game", "网咖", "对战平台", "云游戏", "start云",
-        "xbox", "playstation", "nintendo" });
-    add("聊天社交", {
-        "微信", "wechat", "企业微信", "wework", "qq", "tim", "钉钉", "dingtalk",
-        "飞书", "feishu", "lark", "腾讯会议", "wemeet", "zoom", "microsoft teams",
-        "slack", "discord", "telegram", "skype", "whatsapp", "line", "messenger",
-        "微博", "weibo", "小红书", "知乎", "zhihu", "贴吧", "陌陌", "探探",
-        "soul", "qq邮箱", "网易邮箱", "foxmail", "outlook", "邮件", "thunderbird",
-        "聊天", "社交", "通讯", "会议", "im" });
-    add("办公文档", {
+        "xbox", "playstation", "nintendo", "底特律", "化身为人", "devil may cry" }, {}, false);
+    add("文件夹", {}, {}, true);
+    add("文档", {
         "wps", "金山办公", "kingsoft", "office", "word", "excel", "powerpoint",
         "onenote", "腾讯文档", "docs.qq", "石墨文档", "飞书文档", "notion",
         "obsidian", "语雀", "印象笔记", "evernote", "有道云笔记", "xmind",
         "幕布", "mindmaster", "mindmap", "脑图", "思维导图", "pdf", "acrobat",
         "福昕", "foxit", "万兴pdf", "pdf阅读", "扫描", "ocr", "白描", "百度文库",
         "坚果云", "亿方云", "文档", "表格", "演示", "ppt", "记账", "财务",
-        "发票", "合同", "简历", "办公" });
-    add("设计创作", {
-        "photoshop", "illustrator", "premiere", "after effects", "audition",
-        "lightroom", "indesign", "adobe", "autocad", "autodesk", "3ds max",
-        "3dmax", "maya", "blender", "cinema 4d", "c4d", "zbrush", "sketchup",
-        "rhino", "solidworks", "fusion 360", "revit", "figma", "sketch",
-        "axure", "墨刀", "即时设计", "mastergo", "蓝湖", "剪映", "capcut",
-        "必剪", "达芬奇", "davinci", "blackmagic", "万兴喵影", "filmora",
-        "会声会影", "coreldraw", "corel", "canva", "可画", "稿定设计",
-        "创客贴", "美图秀秀", "krita", "inkscape", "procreate", "creality",
-        "设计", "建模", "渲染", "剪辑", "绘图", "手绘", "画板", "矢量", "建模" });
-    add("开发工具", {
-        "visual studio", "vscode", "vs code", "pycharm", "intellij", "webstorm",
-        "jetbrains", "android studio", "xcode", "python", "git", "github",
-        "gitlab", "sourcetree", "docker", "kubernetes", "node", "npm", "yarn",
-        "postman", "apifox", "fiddler", "charles", "wireshark", "terminal",
-        "powershell", "cmder", "windows terminal", "sublime", "atom", "vim",
-        "neovim", "eclipse", "qt creator", "arduino", "unity", "unreal",
-        "虚幻", "hbuilder", "微信开发者工具", "开发者", "navicat", "dbeaver",
-        "datagrip", "mongodb", "redis", "mysql", "数据库", "xshell", "putty",
-        "winscp", "finalshell", "宝塔", "jenkins", "编译", "sdk", "开发",
-        "api", "debug", "localhost" });
-    add("影音娱乐", {
-        "bilibili", "哔哩哔哩", "b站", "爱奇艺", "iqiyi", "腾讯视频", "优酷",
-        "youku", "芒果tv", "mgtv", "搜狐视频", "抖音", "douyin", "快手",
-        "斗鱼", "虎牙", "直播", "网易云音乐", "qq音乐", "酷狗", "酷我",
-        "汽水音乐", "spotify", "apple music", "喜马拉雅", "蜻蜓fm", "播客",
-        "podcast", "猫耳", "番茄小说", "起点", "小说", "漫画", "potplayer",
-        "vlc", "mpv", "kmplayer", "完美解码", "播放器", "视频", "音乐",
-        "影视", "网盘", "百度网盘", "阿里云盘", "夸克", "123云盘", "迅雷",
-        "thunder", "qbittorrent", "netflix", "youtube", "obs studio" });
-    add("系统工具", {
-        "bandizip", "7-zip", "winrar", "360", "火绒", "huorong", "电脑管家",
-        "杀毒", "卫士", "defender", "ccleaner", "dism++", "diskgenius",
-        "鲁大师", "cpu-z", "gpu-z", "hwmonitor", "everything", "listary",
-        "utools", "powertoys", "驱动", "driver", "清理", "优化", "卸载",
-        "注册表", "压缩", "解压缩", "输入法", "搜狗", "微软拼音",
-        "百度输入法", "teamviewer", "todesk", "向日葵", "anydesk",
-        "vmware", "virtualbox", "沙盒", "系统", "工具", "备份" });
-    add("常用软件", {});   // fallback group
+        "发票", "合同", "简历", "办公" }, {
+        "doc", "docx", "docm", "xls", "xlsx", "xlsm", "xlsb", "ppt", "pptx",
+        "pptm", "pdf", "txt", "md", "rtf", "odt", "ods", "odp", "wps", "et",
+        "dps", "ofd", "epub", "mobi", "csv", "tsv" }, false);
+    add("图片", {
+        "photoshop", "lightroom", "illustrator", "krita", "inkscape", "procreate",
+        "美图秀秀", "canva", "可画", "稿定设计", "创客贴", "画图", "看图",
+        "截图", "snipaste", "snagit", "paint", "acdsee", "irfanview", "honeyview",
+        "光影魔术手" }, {
+        "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "ico",
+        "svg", "heic", "avif", "psd", "ai", "eps", "raw", "cr2", "nef", "arw",
+        "dng", "jfif" }, false);
+    add("其他文件", {}, {}, false);   // fallback group
     c.frames.clear();
     c.settings.hide_native_icons = true;
+    c.rules_version = 2;
     c.initialized = true;
     return c;
 }
@@ -141,9 +171,7 @@ static int group_index_by_name(const AppConfig& cfg, const std::wstring& name) {
 int classify_group(const std::wstring& displayName, const std::wstring& evidence,
                    const AppConfig& cfg) {
     std::wstring low = lower_wide(evidence.empty() ? displayName : evidence);
-    int fallback = -1;
-    for (size_t gi = 0; gi < cfg.groups.size(); ++gi)
-        if (cfg.groups[gi].keywords.empty() && fallback < 0) fallback = (int)gi;
+    int fallback = fallback_group_index(cfg);
 
     // Hard signals from shortcut targets: a steam:// URL or a path inside a
     // game launcher's library is a game even if its label says "Shortcut".
@@ -168,7 +196,7 @@ int classify_group(const std::wstring& displayName, const std::wstring& evidence
             if (kw.empty()) continue;
             std::wstring k = lower_wide(desk::utf8_to_wide(kw));
             if (k.size() < bestLen) continue;
-            if (low.find(k) == std::wstring::npos) continue;
+            if (!contains_keyword(low, k)) continue;
             if (k.size() <= bestLen) continue;
             bestLen = k.size(); best = (int)gi;
         }
@@ -177,21 +205,181 @@ int classify_group(const std::wstring& displayName, const std::wstring& evidence
     return fallback >= 0 ? fallback : (cfg.groups.empty() ? -1 : 0);
 }
 
-// Older config files only had 5 groups. Append new built-in groups and
-// refresh built-in keyword lists, keeping all user items and tab indices.
-static void migrate_groups(AppConfig& cfg) {
-    AppConfig def = default_config();
-    for (const auto& dg : def.groups) {
-        bool found = false;
-        for (auto& g : cfg.groups) {
-            if (g.name == dg.name) {
-                found = true;
-                if (!dg.keywords.empty()) g.keywords = dg.keywords;
-                break;
-            }
+static int folder_group_index(const AppConfig& cfg) {
+    for (size_t i = 0; i < cfg.groups.size(); ++i)
+        if (cfg.groups[i].folders) return (int)i;
+    return -1;
+}
+
+static int extension_group_index(const AppConfig& cfg, const std::wstring& ext) {
+    std::wstring tail = ext;
+    if (!tail.empty() && tail[0] == L'.') tail.erase(0, 1);
+    if (tail.empty()) return -1;
+    for (size_t i = 0; i < cfg.groups.size(); ++i) {
+        for (const auto& raw : cfg.groups[i].extensions) {
+            std::wstring e = lower_wide(desk::utf8_to_wide(raw));
+            if (!e.empty() && e[0] == L'.') e.erase(0, 1);
+            if (e == tail) return (int)i;
         }
-        if (!found) cfg.groups.push_back(dg);
     }
+    return -1;
+}
+
+int classify_path(const std::wstring& path, const AppConfig& cfg) {
+    if (path.empty() || cfg.groups.empty()) return -1;
+    std::wstring p = normalize_path(path);
+    DWORD attr = GetFileAttributesW(p.c_str());
+    bool isDir = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+    if (attr == INVALID_FILE_ATTRIBUTES && !p.empty() &&
+        (p.back() == L'\\' || p.back() == L'/')) isDir = true;
+
+    int fallback = fallback_group_index(cfg);
+    if (isDir) {
+        int g = folder_group_index(cfg);
+        return g >= 0 ? g : fallback;
+    }
+
+    std::wstring ext = path_extension(p);
+    int eg = extension_group_index(cfg, ext);
+    if (eg >= 0) return eg;
+
+    // Application shortcuts / executables carry app names in their labels and
+    // targets (Steam/Epic URLs, .lnk target paths, etc.), so keyword rules apply
+    // only to them. Ordinary scripts or data files stay in "其他文件" instead of
+    // being matched by a substring in their filename.
+    if (launchable_extension(ext)) {
+        std::wstring display = desk::display_name(p);
+        std::wstring evidence = desk::classify_evidence(p);
+        return classify_group(display, evidence, cfg);
+    }
+    return fallback;
+}
+
+static bool old_builtin_name(const std::string& name) {
+    static const char* names[] = {
+        "游戏", "聊天社交", "办公文档", "设计创作", "开发工具",
+        "影音娱乐", "系统工具", "常用软件"
+    };
+    for (const char* n : names) if (name == n) return true;
+    return false;
+}
+
+static void auto_place_group(DeskGroup& g, const FrameCfg& fr) {
+    int cols = std::max(1, fr.cols);
+    for (size_t i = 0; i < g.items.size(); ++i) {
+        g.items[i].col = (int)(i % cols);
+        g.items[i].row = (int)(i / cols);
+    }
+}
+
+// Replace the group set with a profile, keep existing frame positions and
+// redistribute the groups across those frames, then reclassify every item that
+// was already known plus every current desktop item. User files are never
+// moved or deleted.
+static void apply_group_profile(AppConfig& cfg, const std::vector<DeskGroup>& profile) {
+    if (profile.empty()) return;
+
+    std::map<std::wstring, std::wstring> unique;
+    auto add_path = [&](const std::wstring& raw) {
+        if (raw.empty()) return;
+        std::wstring p = normalize_path(raw);
+        if (p.empty()) return;
+        unique.emplace(lower_wide(p), p);
+    };
+    for (const auto& g : cfg.groups)
+        for (const auto& it : g.items)
+            add_path(desk::utf8_to_wide(it.path));
+    for (const auto& p : desk::enum_desktop_files()) add_path(p);
+
+    std::vector<std::wstring> paths;
+    paths.reserve(unique.size());
+    for (const auto& kv : unique) paths.push_back(kv.second);
+    std::sort(paths.begin(), paths.end(), [](const std::wstring& a, const std::wstring& b) {
+        std::wstring da = lower_wide(desk::display_name(a));
+        std::wstring db = lower_wide(desk::display_name(b));
+        if (da != db) return da < db;
+        return lower_wide(a) < lower_wide(b);
+    });
+
+    std::vector<FrameCfg> oldFrames = cfg.frames;
+    cfg.groups.clear();
+    for (const auto& g : profile) {
+        DeskGroup ng = g;
+        ng.items.clear();
+        cfg.groups.push_back(std::move(ng));
+    }
+
+    int n = (int)cfg.groups.size();
+    int oldN = (int)oldFrames.size();
+    int target = oldN > 0 ? oldN : std::min(3, std::max(1, (n + 1) / 2));
+    int need = (n + 3) / 4;          // the tab strip shows at most four tabs
+    if (target < need) target = need;
+    if (target > n) target = n;
+
+    cfg.frames.clear();
+    const int presets[] = { 0, 2, 3 };
+    int screenW = (int)GetSystemMetrics(SM_CXSCREEN);
+    int screenH = (int)GetSystemMetrics(SM_CYSCREEN);
+    (void)screenH;
+    int slotW = std::max(360, screenW / 3);
+    for (int i = 0; i < target; ++i) {
+        FrameCfg fr;
+        if (i < oldN) {
+            fr = oldFrames[i];
+        } else {
+            fr = FrameCfg{};
+            fr.cols = 4;
+            fr.rows = 4;
+            fr.theme = presets[i % 3];
+            fr.opacity = 88;
+            fr.x = 40 + (i % 3) * slotW;
+            fr.y = 48 + (i / 3) * 560;
+        }
+        fr.tabs.clear();
+        fr.active = 0;
+        fr.collapsed = false;
+        cfg.frames.push_back(std::move(fr));
+    }
+
+    int base = n / target, extra = n % target, gi = 0;
+    for (int i = 0; i < target; ++i) {
+        int count = base + (i < extra ? 1 : 0);
+        for (int k = 0; k < count; ++k) cfg.frames[i].tabs.push_back(gi++);
+    }
+
+    int fallback = fallback_group_index(cfg);
+    for (const auto& p : paths) {
+        int g = classify_path(p, cfg);
+        if (g < 0 || g >= (int)cfg.groups.size()) g = fallback;
+        if (g < 0 || g >= (int)cfg.groups.size()) g = 0;
+        DeskItem di;
+        di.path = desk::wide_to_utf8(p);
+        cfg.groups[g].items.push_back(std::move(di));
+    }
+    for (auto& fr : cfg.frames)
+        for (int tab : fr.tabs)
+            if (tab >= 0 && tab < (int)cfg.groups.size())
+                auto_place_group(cfg.groups[tab], fr);
+
+    cfg.rules_version = 2;
+    cfg.initialized = true;
+}
+
+// One-time upgrade from the pre-1.2.5 built-in groups to the new, type-based
+// categories. Custom groups are left untouched; those users can use the
+// "restore defaults" button in the settings center.
+static void migrate_builtin_profile(AppConfig& cfg) {
+    if (!cfg.initialized || cfg.rules_version >= 2) return;
+    bool oldProfile = !cfg.groups.empty();
+    for (const auto& g : cfg.groups) {
+        if (!old_builtin_name(g.name)) { oldProfile = false; break; }
+    }
+    if (oldProfile) {
+        apply_group_profile(cfg, default_config().groups);
+        cfg.settings.hide_native_icons = true;
+    }
+    cfg.rules_version = 2;
+    save_config(cfg);
 }
 
 static void parse_items(const Json& j, std::vector<DeskItem>& out) {
@@ -240,14 +428,17 @@ AppConfig load_config() {
                 }
                 cfg.settings.hide_native_icons = root.at("hide_native_icons").as_bool(true);
                 cfg.initialized = !cfg.groups.empty();
+                cfg.rules_version = 0;
             } catch (...) { cfg = AppConfig(); }
         }
+        migrate_builtin_profile(cfg);
         return cfg;
     }
     std::ostringstream ss; ss << f.rdbuf();
     try {
         Json root = JsonParser(ss.str()).parse();
         cfg.initialized = root.at("initialized").as_bool(false);
+        cfg.rules_version = root.at("rules_version").as_int(0);
         Json st = root.at("settings");
         cfg.settings.hide_native_icons = st.at("hide_native_icons").as_bool(true);
         cfg.settings.auto_start = st.at("auto_start").as_bool(false);
@@ -272,6 +463,15 @@ AppConfig load_config() {
                 const Json& kw = g.at("keywords");
                 if (kw.type == Json::Array)
                     for (const Json& k : kw.arr) dg.keywords.push_back(k.as_string());
+                const Json& ex = g.at("extensions");
+                if (ex.type == Json::Array) {
+                    for (const Json& e : ex.arr) {
+                        std::string v = lower_utf8(e.as_string());
+                        if (!v.empty() && v[0] == '.') v.erase(0, 1);
+                        if (!v.empty()) dg.extensions.push_back(v);
+                    }
+                }
+                dg.folders = g.at("folders").as_bool(false);
                 parse_items(g.at("items"), dg.items);
                 cfg.groups.push_back(std::move(dg));
             }
@@ -306,13 +506,14 @@ AppConfig load_config() {
         cfg = AppConfig();
     }
     if (cfg.groups.empty() && cfg.initialized) cfg = default_config();
-    if (cfg.initialized) migrate_groups(cfg);
+    migrate_builtin_profile(cfg);
     return cfg;
 }
 
 void save_config(const AppConfig& cfg) {
     std::ostringstream ss;
-    ss << "{\n  \"initialized\": " << (cfg.initialized ? "true" : "false") << ",\n";
+    ss << "{\n  \"initialized\": " << (cfg.initialized ? "true" : "false")
+       << ",\n  \"rules_version\": " << cfg.rules_version << ",\n";
     ss << "  \"settings\": {\"hide_native_icons\": "
        << (cfg.settings.hide_native_icons ? "true" : "false")
        << ", \"auto_start\": " << (cfg.settings.auto_start ? "true" : "false")
@@ -335,7 +536,12 @@ void save_config(const AppConfig& cfg) {
             if (k) ss << ", ";
             ss << json_escape(g.keywords[k]);
         }
-        ss << "], \"items\": [";
+        ss << "], \"extensions\": [";
+        for (size_t k = 0; k < g.extensions.size(); ++k) {
+            if (k) ss << ", ";
+            ss << json_escape(g.extensions[k]);
+        }
+        ss << "], \"folders\": " << (g.folders ? "true" : "false") << ", \"items\": [";
         for (size_t ii = 0; ii < g.items.size(); ++ii) {
             if (ii) ss << ", ";
             ss << "{\"path\": " << json_escape(g.items[ii].path)
@@ -368,8 +574,137 @@ void save_config(const AppConfig& cfg) {
 }
 
 // ---------------------------------------------------------------------------
+// Shareable classification rules. The file is plain JSON so it can be edited
+// and sent to another XiaoU Desk user; importing it replaces the current group
+// definitions and reclassifies all items.
+static std::string trim_utf8(std::string s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return {};
+    size_t z = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, z - a + 1);
+}
+
+std::string rules_to_json(const AppConfig& cfg) {
+    std::ostringstream ss;
+    ss << "{\n  \"format\": \"xiao-u-desk-rules\",\n  \"version\": 1,\n  \"rules\": [";
+    for (size_t gi = 0; gi < cfg.groups.size(); ++gi) {
+        const DeskGroup& g = cfg.groups[gi];
+        if (gi) ss << ",";
+        ss << "\n    {\"name\": " << json_escape(g.name) << ", \"keywords\": [";
+        for (size_t k = 0; k < g.keywords.size(); ++k) {
+            if (k) ss << ", ";
+            ss << json_escape(g.keywords[k]);
+        }
+        ss << "], \"extensions\": [";
+        for (size_t k = 0; k < g.extensions.size(); ++k) {
+            if (k) ss << ", ";
+            ss << json_escape(g.extensions[k]);
+        }
+        ss << "], \"folders\": " << (g.folders ? "true" : "false") << "}";
+    }
+    ss << "\n  ]\n}\n";
+    return ss.str();
+}
+
+bool export_rules_file(const AppConfig& cfg, const std::wstring& path, std::string& error) {
+    error.clear();
+    if (cfg.groups.empty()) { error = "没有可导出的分类规则"; return false; }
+    if (path.empty()) { error = "文件路径为空"; return false; }
+    std::ofstream f(path.c_str(), std::ios::binary | std::ios::trunc);
+    if (!f) { error = "无法写入规则文件"; return false; }
+    std::string text = rules_to_json(cfg);
+    f.write(text.data(), (std::streamsize)text.size());
+    if (!f) { error = "写入规则文件失败"; return false; }
+    return true;
+}
+
+static bool parse_rule_text(const std::string& text, std::vector<DeskGroup>& out,
+                            std::string& error) {
+    try {
+        Json root = JsonParser(text).parse();
+        const Json* arr = nullptr;
+        if (root.type == Json::Array) arr = &root;
+        else if (root.at("rules").type == Json::Array) arr = &root.at("rules");
+        else if (root.at("groups").type == Json::Array) arr = &root.at("groups");
+        if (!arr || arr->arr.empty()) {
+            error = "不是有效的分类规则文件（缺少 rules 数组）";
+            return false;
+        }
+        if (arr->arr.size() > 64) {
+            error = "分组数量过多（最多 64 个）";
+            return false;
+        }
+        std::set<std::string> names;
+        for (const Json& jg : arr->arr) {
+            if (jg.type != Json::Object) {
+                error = "规则数组里存在非对象项目";
+                return false;
+            }
+            DeskGroup g;
+            g.name = trim_utf8(jg.at("name").as_string());
+            if (g.name.empty()) { error = "分组名称不能为空"; return false; }
+            if (!names.insert(g.name).second) {
+                error = "分组名称重复：" + g.name;
+                return false;
+            }
+            std::set<std::string> kseen;
+            const Json& kw = jg.at("keywords");
+            if (kw.type == Json::Array) {
+                for (const Json& k : kw.arr) {
+                    std::string v = trim_utf8(k.as_string());
+                    if (v.empty()) continue;
+                    if (kseen.insert(lower_utf8(v)).second) g.keywords.push_back(std::move(v));
+                }
+            }
+            std::set<std::string> eseen;
+            const Json& ex = jg.at("extensions");
+            if (ex.type == Json::Array) {
+                for (const Json& e : ex.arr) {
+                    std::string v = trim_utf8(e.as_string());
+                    if (v.empty()) continue;
+                    v = lower_utf8(v);
+                    if (!v.empty() && v[0] == '.') v.erase(0, 1);
+                    if (!v.empty() && eseen.insert(v).second) g.extensions.push_back(std::move(v));
+                }
+            }
+            g.folders = jg.at("folders").as_bool(false);
+            out.push_back(std::move(g));
+        }
+        return !out.empty();
+    } catch (...) {
+        error = "规则文件不是有效的 JSON";
+        return false;
+    }
+}
+
+bool import_rules_file(const std::wstring& path, AppConfig& cfg, std::string& error) {
+    error.clear();
+    std::ifstream f(path.c_str(), std::ios::binary);
+    if (!f) { error = "无法打开规则文件"; return false; }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    std::string text = ss.str();
+    if (text.size() > 2 * 1024 * 1024) { error = "规则文件过大"; return false; }
+    if (text.size() >= 3 &&
+        (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB &&
+        (unsigned char)text[2] == 0xBF) {
+        text.erase(0, 3);
+    }
+    std::vector<DeskGroup> groups;
+    if (!parse_rule_text(text, groups, error)) return false;
+    apply_group_profile(cfg, groups);
+    return true;
+}
+
+bool apply_default_profile(AppConfig& cfg) {
+    apply_group_profile(cfg, default_config().groups);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Optional OpenAI-compatible classifier. Only called for items that no local
-// rule matched; any network/parse failure falls back silently to "常用软件".
+// rule matched; any network/parse failure falls back silently to the fallback
+// group.
 std::vector<std::string> ai_classify(const std::vector<std::wstring>& names,
                                      const std::vector<std::string>& groupNames,
                                      const AiSettings& ai) {
@@ -395,7 +730,7 @@ std::vector<std::string> ai_classify(const std::vector<std::wstring>& names,
     std::string items;
     for (size_t i = 0; i < names.size(); ++i)
         items += std::to_string(i + 1) + ". " + desk::wide_to_utf8(names[i]) + "\n";
-    std::string sys = "You classify Windows desktop shortcuts. Reply ONLY with a JSON array of "
+    std::string sys = "You classify Windows desktop items. Reply ONLY with a JSON array of "
                       "group names, exactly one per item, in the same order. Allowed groups: " + groups;
     std::string body = "{\"model\": " + json_escape(ai.model) + ", \"temperature\": 0, "
                        "\"messages\": [{\"role\": \"system\", \"content\": " + json_escape(sys) +

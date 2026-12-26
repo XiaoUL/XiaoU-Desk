@@ -12,8 +12,11 @@ struct DeskItem {
 
 // A logical group of icons. Keywords drive automatic classification.
 struct DeskGroup {
-    std::string name = "常用软件";
+    std::string name = "其他文件";
     std::vector<std::string> keywords;
+    // Lower-case extensions without a leading dot (for example "pdf").
+    std::vector<std::string> extensions;
+    bool folders = false;           // this rule catches desktop directories
     std::vector<DeskItem> items;
 };
 
@@ -58,6 +61,7 @@ struct AppConfig {
     GlobalSettings settings;
     AiSettings ai;
     bool initialized = false;
+    int rules_version = 2;          // migration marker for built-in categories
 };
 
 std::string config_path();
@@ -74,6 +78,22 @@ int classify_group(const std::wstring& displayName, const std::wstring& evidence
 inline int classify_group(const std::wstring& displayName, const AppConfig& cfg) {
     return classify_group(displayName, displayName, cfg);
 }
+
+// Full path-aware classification: directories -> folder group, file types ->
+// extension groups, shortcuts/ executables -> keyword groups, rest -> fallback.
+int classify_path(const std::wstring& path, const AppConfig& cfg);
+// Index of the group that catches everything not matched by a local rule.
+int fallback_group_index(const AppConfig& cfg);
+
+// Shareable classification rule file (JSON). Exports only group names,
+// keywords, extensions and folder flags; importing replaces the group set and
+// reclassifies every known desktop item.
+std::string rules_to_json(const AppConfig& cfg);
+bool export_rules_file(const AppConfig& cfg, const std::wstring& path, std::string& error);
+bool import_rules_file(const std::wstring& path, AppConfig& cfg, std::string& error);
+
+// Restore the built-in category profile and reclassify all items.
+bool apply_default_profile(AppConfig& cfg);
 
 // Ask the configured model to name the best group for a batch of unknown items.
 // Returns group names in the same order; empty string means "no answer".

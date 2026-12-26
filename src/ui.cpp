@@ -191,12 +191,15 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
                 int hoverIndex, int dragIndex, bool dropActive,
                 int tabBtnHover, float pulse, int landTile, float landP,
                 int scrollTop, int totalRows, int visibleRows,
-                const std::vector<int>& selectedTiles, const RECT* marquee) {
+                const std::vector<int>& selectedTiles, const RECT* marquee,
+                bool animatingCollapse, float arrowP) {
     using namespace Gdiplus;
     const Theme t = theme_for(themeIndex, customColor, useCustom);
     const int bw = w - SHADOW;
-    const int bh = (collapsed ? TITLE_H + (tabs.size() > 1 ? TAB_H : 0) : h - SHADOW);
+    const bool drawCollapsed = collapsed && !animatingCollapse;
+    const int bh = (drawCollapsed ? TITLE_H + (tabs.size() > 1 ? TAB_H : 0) : h - SHADOW);
     const int tabCount = (int)tabs.size();
+    if (arrowP < 0.0f) arrowP = collapsed ? 1.0f : 0.0f;
 
     Graphics g(hdc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -275,16 +278,28 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     // Title-bar buttons
     sf.SetAlignment(StringAlignmentCenter);
     int right = bw - BTN_RIGHT;
-    struct Btn { int x; const wchar_t* s; };
-    Btn btns[2] = {
-        { right - 2 * BTN_W - BTN_GAP, L"⚙" },
-        { right - BTN_W,               collapsed ? L"▾" : L"▴" },
-    };
-    for (const Btn& b : btns) {
-        SolidBrush bb(Color(t.dark ? 26 : 40, 255, 255, 255));
-        fill_rounded(g, b.x, S(7), BTN_W, TITLE_H - S(14), S(7), bb);
-        g.DrawString(b.s, 1, &symFont,
-            RectF((REAL)b.x, SR(6), (REAL)BTN_W, (REAL)(TITLE_H - S(12))), &sf, &textBrush);
+    int gearX = right - 2 * BTN_W - BTN_GAP;
+    int collapseX = right - BTN_W;
+    SolidBrush btnBg(Color(t.dark ? 26 : 40, 255, 255, 255));
+    fill_rounded(g, gearX, S(7), BTN_W, TITLE_H - S(14), S(7), btnBg);
+    fill_rounded(g, collapseX, S(7), BTN_W, TITLE_H - S(14), S(7), btnBg);
+    g.DrawString(L"⚙", 1, &symFont,
+        RectF((REAL)gearX, SR(6), (REAL)BTN_W, (REAL)(TITLE_H - S(12))), &sf, &textBrush);
+    {
+        Pen chev(c(t.text, 255), std::max(1.4f, 1.65f * g_scale));
+        chev.SetStartCap(LineCapRound);
+        chev.SetEndCap(LineCapRound);
+        chev.SetLineJoin(LineJoinRound);
+        GraphicsState st = g.Save();
+        g.TranslateTransform((REAL)(collapseX + BTN_W / 2), (REAL)(TITLE_H / 2));
+        g.RotateTransform(180.0f * std::clamp(arrowP, 0.0f, 1.0f));
+        PointF pts[3] = {
+            PointF((REAL)-S(4), (REAL)-S(2)),
+            PointF(0.0f, (REAL)S(2)),
+            PointF((REAL)S(4), (REAL)-S(2)),
+        };
+        g.DrawLines(&chev, pts, 3);
+        g.Restore(st);
     }
 
     // Tab strip (only for stacked frames)
@@ -313,7 +328,15 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
         (void)tabBtnHover;   // tab strip is purely navigational now
     }
 
-    if (collapsed) return;
+    if (drawCollapsed) return;
+
+    // While collapsing, clip the scrolling content to the shrinking body so the
+    // icons disappear smoothly with the bottom edge instead of popping away.
+    GraphicsPath animClip;
+    if (animatingCollapse) {
+        build_rounded(animClip, 0, 0, bw, bh, RADIUS);
+        g.SetClip(&animClip);
+    }
 
     // Content separator
     Pen csep(c(t.border, (BYTE)(t.dark ? 60 : 110)), 1.0f);
@@ -331,7 +354,7 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     for (size_t i = 0; i < tiles.size(); ++i) {
         const Tile& tile = tiles[i];
         RECT r = tile_rect(tile.col, tile.row, tabCount);
-        if (r.bottom > bh) continue;
+        if (!animatingCollapse && r.bottom > bh) continue;
         bool hovered = ((int)i == hoverIndex);
         bool dragged = ((int)i == dragIndex);
         bool selected = std::find(selectedTiles.begin(), selectedTiles.end(), (int)i) != selectedTiles.end();
@@ -445,7 +468,7 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     }
 
     // Scroll indicator: more icon rows exist than fit; the wheel moves through them.
-    if (!collapsed && totalRows > visibleRows && visibleRows > 0) {
+    if (!collapsed && !animatingCollapse && totalRows > visibleRows && visibleRows > 0) {
         int trackTop = content_top(tabCount) + PAD_Y + S(2);
         int trackH = bh - trackTop - PAD_BOTTOM - S(2);
         if (trackH > S(20)) {
@@ -465,13 +488,16 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     }
 
     // Resize grip: a soft corner pad with three diagonal lines, easy to grab.
-    int gs = std::max(S(14), S(16));
-    SolidBrush pad(Color(t.dark ? 42 : 58, 255, 255, 255));
-    fill_rounded(g, bw - gs - S(3), bh - gs - S(3), gs, gs, S(5), pad);
-    Pen grip(c(t.subtext, 195), 1.2f);
-    for (int i = 0; i < 3; ++i)
-        g.DrawLine(&grip, (REAL)(bw - S(14)), (REAL)(bh - S(6) - i * S(4)),
-                   (REAL)(bw - S(6) - i * S(4)), (REAL)(bh - S(14)));
+    if (!animatingCollapse) {
+        int gs = std::max(S(14), S(16));
+        SolidBrush pad(Color(t.dark ? 42 : 58, 255, 255, 255));
+        fill_rounded(g, bw - gs - S(3), bh - gs - S(3), gs, gs, S(5), pad);
+        Pen grip(c(t.subtext, 195), 1.2f);
+        for (int i = 0; i < 3; ++i)
+            g.DrawLine(&grip, (REAL)(bw - S(14)), (REAL)(bh - S(6) - i * S(4)),
+                       (REAL)(bw - S(6) - i * S(4)), (REAL)(bh - S(14)));
+    }
+    if (animatingCollapse) g.ResetClip();
 }
 
 void draw_ghost(HDC hdc, int w, int h, HICON icon, const std::wstring& label,

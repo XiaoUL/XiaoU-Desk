@@ -164,13 +164,12 @@ std::vector<std::wstring> enum_desktop_files() {
         do {
             std::wstring name = fd.cFileName;
             if (name == L"." || name == L"..") continue;
-            if (lower(name) == L"desktop.ini") continue;
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            std::wstring ext;
-            size_t dot = name.rfind(L'.');
-            if (dot != std::wstring::npos) ext = lower(name.substr(dot));
-            if (ext != L".lnk" && ext != L".url" && ext != L".exe" &&
-                ext != L".bat" && ext != L".cmd") continue;
+            // Match what Explorer normally shows on the desktop: skip hidden /
+            // system entries, desktop.ini, temp Office lock files and Thumbs.db.
+            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+            std::wstring lname = lower(name);
+            if (lname == L"desktop.ini" || lname == L"thumbs.db") continue;
+            if (lname.rfind(L"~$", 0) == 0) continue;
             out.push_back(dir + L"\\" + name);
         } while (FindNextFileW(h, &fd));
         FindClose(h);

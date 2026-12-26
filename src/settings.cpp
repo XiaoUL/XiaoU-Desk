@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <utility>
 
@@ -80,9 +81,13 @@ enum {
     IDC_SNAP = 2136, IDC_ANIM = 2137,
     IDC_AI_ENABLED = 2138, IDC_AI_ENDPOINT = 2139, IDC_AI_MODEL = 2140,
     IDC_AI_KEY = 2141, IDC_AI_TEST = 2142,
-    IDC_SCALE_CB = 2143, IDC_DESKTOP_ONLY = 2144
+    IDC_SCALE_CB = 2143, IDC_DESKTOP_ONLY = 2144,
+    IDC_RULES_EXPORT = 2145, IDC_RULES_IMPORT = 2146, IDC_RULES_RESET = 2147
 };
 const UINT_PTR IDT_HOVER = 78;   // polls the cursor so hover never flickers
+const UINT_PTR IDT_ANIM = 79;    // 16 ms tick for page / hover transitions
+const float PAGE_ANIM_MS = 190.0f;
+const float PAGE_SLIDE_PX = 16.0f;
 
 AppConfig* gCfg = nullptr;
 Hooks gHooks;
@@ -98,7 +103,18 @@ HFONT gFont = nullptr;
 HBRUSH gWhiteBrush = nullptr;
 HBRUSH gFieldBrush = nullptr;
 std::wstring gOrigName;
-std::vector<std::pair<int, int>> gCtlPage;   // (control id, page or -1 for always)
+struct CtlInfo {
+    int id;
+    int page;        // page index, or -1 for always-visible footer
+    POINT base;      // resting position in the dialog client area
+};
+std::vector<CtlInfo> gCtlPage;
+bool gAnimTimerOn = false;
+bool gPageAnimActive = false;
+int gPageAnimFrom = PAGE_APPEARANCE;
+DWORD gPageAnimT0 = 0;
+int gPageOffset = 0;
+float gNavHoverAnim[PAGE_COUNT] = {};
 
 // --- small drawing helpers -----------------------------------------------
 Color col(DWORD rgb, BYTE a = 255) {
@@ -194,7 +210,7 @@ HWND ctl(const wchar_t* cls, const wchar_t* text_, DWORD style,
         if (cls && (wcscmp(cls, L"EDIT") == 0 || wcscmp(cls, L"COMBOBOX") == 0 ||
                     wcscmp(cls, L"LISTBOX") == 0))
             xui::style_edit(c);
-        gCtlPage.emplace_back(id, gBuildPage);
+        gCtlPage.push_back({ id, gBuildPage, { x, y } });
         ShowWindow(c, (gBuildPage == -1 || gBuildPage == PAGE_APPEARANCE) ? SW_SHOW : SW_HIDE);
     }
     return c;
@@ -210,7 +226,7 @@ HWND button(const wchar_t* text_, int x, int y, int w, int h, int id, bool prima
 HWND checkbox(const wchar_t* text_, int x, int y, int w, int h, int id) {
     HWND c = xui::checkbox(gDlg, id, text_, x, y, w, h);
     if (c) {
-        gCtlPage.emplace_back(id, gBuildPage);
+        gCtlPage.push_back({ id, gBuildPage, { x, y } });
         ShowWindow(c, (gBuildPage == -1 || gBuildPage == PAGE_APPEARANCE) ? SW_SHOW : SW_HIDE);
     }
     return c;
@@ -231,6 +247,9 @@ const wchar_t* btn_text(int id) {
     case IDC_GROUP_NEW: return L"＋ 新建";
     case IDC_GROUP_DEL: return L"－ 删除";
     case IDC_CLASSIFY: return L"按规则重新分类";
+    case IDC_RULES_EXPORT: return L"导出规则";
+    case IDC_RULES_IMPORT: return L"导入规则";
+    case IDC_RULES_RESET: return L"恢复默认";
     case IDC_OPEN_CONFIG: return L"打开配置目录";
     case IDC_OPEN_HELP: return L"查看使用说明";
     case IDC_SPONSOR_README: return L"查看项目说明";
@@ -438,6 +457,8 @@ void copy_share_text() {
     const std::wstring s =
         L"XiaoU Desk · 小U桌面 —— 原生 Win32 桌面收纳框\n"
         L"把桌面图标收进一块亚克力玻璃框里，纯 C++ 编写，单文件绿色运行。\n"
+        L"默认按 聊天 / 游戏 / 文件夹 / 文档 / 图片 / 其他文件 分类；\n"
+        L"分类规则可导出为 JSON 分享给别人，导入即可复用。\n"
         L"by XiaoU Studio · MIT License";
     if (!OpenClipboard(gDlg)) return;
     EmptyClipboard();
@@ -451,16 +472,158 @@ void copy_share_text() {
     MessageBoxW(gDlg, L"分享文案已复制到剪贴板。", L"已复制", MB_OK | MB_ICONINFORMATION);
 }
 
+std::wstring pick_rules_file(bool save) {
+    wchar_t path[32768]{};
+    if (save) lstrcpynW(path, L"XiaoU Desk 分类规则.json", 32768);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = gDlg;
+    ofn.lpstrFilter = L"分类规则 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = 32768;
+    ofn.lpstrTitle = save ? L"导出分类规则" : L"导入分类规则";
+    ofn.lpstrDefExt = L"json";
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
+                (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    if (save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn)) return path;
+    return {};
+}
+
 // --- page switching ------------------------------------------------------
+void apply_page_offset(int off) {
+    if (!gDlg || gPage < 0 || gPage >= PAGE_COUNT) return;
+    for (const auto& e : gCtlPage) {
+        if (e.page != gPage) continue;   // footer (-1) and other pages stay put
+        HWND c = GetDlgItem(gDlg, e.id);
+        if (!c) continue;
+        SetWindowPos(c, nullptr, e.base.x + off, e.base.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+float page_anim_ease(float p) {
+    p = std::clamp(p, 0.0f, 1.0f);
+    float q = 1.0f - p;
+    return 1.0f - q * q * q;
+}
+
+int page_offset_at(DWORD now) {
+    float p = std::clamp((float)(now - gPageAnimT0) / PAGE_ANIM_MS, 0.0f, 1.0f);
+    int dir = (gPage > gPageAnimFrom) ? 1 : -1;
+    return (int)std::lround((float)dir * PAGE_SLIDE_PX * (1.0f - page_anim_ease(p)));
+}
+
+void ensure_anim_timer() {
+    if (!gAnimTimerOn && gDlg) {
+        SetTimer(gDlg, IDT_ANIM, 16, nullptr);
+        gAnimTimerOn = true;
+    }
+}
+
+void invalidate_page_area(HWND hwnd) {
+    RECT ar{ 0, 0, W, CARD_Y + CARD_H + 4 };
+    InvalidateRect(hwnd, &ar, FALSE);
+    RECT nr{ 10, NAV_Y0 - 4, 190, NAV_Y0 + PAGE_COUNT * NAV_STEP + 4 };
+    InvalidateRect(hwnd, &nr, FALSE);
+}
+
+void finish_page_anim() {
+    if (!gPageAnimActive) return;
+    apply_page_offset(0);
+    gPageAnimActive = false;
+    gPageOffset = 0;
+}
+
+bool nav_hover_busy() {
+    for (int i = 0; i < PAGE_COUNT; ++i) {
+        float target = (i == gNavHover && i != gPage) ? 1.0f : 0.0f;
+        if (std::fabs(gNavHoverAnim[i] - target) > 0.002f) return true;
+    }
+    return false;
+}
+
+void settings_anim_tick(HWND hwnd) {
+    if (gCfg && !gCfg->settings.animations) {
+        bool hadPage = gPageAnimActive;
+        finish_page_anim();
+        for (int i = 0; i < PAGE_COUNT; ++i)
+            gNavHoverAnim[i] = (i == gNavHover && i != gPage) ? 1.0f : 0.0f;
+        if (hadPage) {
+            RECT ar{ 0, 0, W, CARD_Y + CARD_H + 4 };
+            InvalidateRect(hwnd, &ar, FALSE);
+        }
+        if (gAnimTimerOn) {
+            KillTimer(hwnd, IDT_ANIM);
+            gAnimTimerOn = false;
+        }
+        return;
+    }
+    DWORD now = GetTickCount();
+    bool pageChanged = false;
+    if (gPageAnimActive) {
+        if (now - gPageAnimT0 >= (DWORD)PAGE_ANIM_MS) {
+            finish_page_anim();
+            pageChanged = true;
+        } else {
+            int off = page_offset_at(now);
+            if (off != gPageOffset) {
+                gPageOffset = off;
+                apply_page_offset(off);
+                pageChanged = true;
+            }
+        }
+    }
+    bool navChanged = false;
+    for (int i = 0; i < PAGE_COUNT; ++i) {
+        float target = (i == gNavHover && i != gPage) ? 1.0f : 0.0f;
+        float v = gNavHoverAnim[i];
+        float nv = v + (target - v) * 0.34f;
+        if (std::fabs(target - nv) < 0.004f) nv = target;
+        if (std::fabs(nv - v) > 0.0005f) {
+            gNavHoverAnim[i] = nv;
+            navChanged = true;
+        }
+    }
+    if (pageChanged) {
+        RECT ar{ 0, 0, W, CARD_Y + CARD_H + 4 };
+        InvalidateRect(hwnd, &ar, FALSE);
+    }
+    if (navChanged) {
+        RECT navRect{ 10, NAV_Y0 - 4, 190, NAV_Y0 + PAGE_COUNT * NAV_STEP + 4 };
+        InvalidateRect(hwnd, &navRect, FALSE);
+    }
+    if (!gPageAnimActive && !nav_hover_busy() && gAnimTimerOn) {
+        KillTimer(hwnd, IDT_ANIM);
+        gAnimTimerOn = false;
+    }
+}
+
 void switch_page(int p) {
     if (p < 0 || p >= PAGE_COUNT) return;
+    finish_page_anim();
+    if (gPage == p) return;
+    int oldPage = gPage;
     if (gPage == PAGE_GROUPS && p != PAGE_GROUPS) commit_group_fields();
     gPage = p;
     for (const auto& e : gCtlPage) {
-        HWND c = GetDlgItem(gDlg, e.first);
-        if (c) ShowWindow(c, (e.second == -1 || e.second == p) ? SW_SHOW : SW_HIDE);
+        HWND c = GetDlgItem(gDlg, e.id);
+        if (c) ShowWindow(c, (e.page == -1 || e.page == p) ? SW_SHOW : SW_HIDE);
     }
-    InvalidateRect(gDlg, nullptr, FALSE);
+    bool animate = gCfg && gCfg->settings.animations;
+    if (!animate) {
+        gPageAnimActive = false;
+        gPageOffset = 0;
+        apply_page_offset(0);
+        invalidate_page_area(gDlg);
+        return;
+    }
+    gPageAnimFrom = oldPage;
+    gPageAnimActive = true;
+    gPageAnimT0 = GetTickCount();
+    gPageOffset = page_offset_at(gPageAnimT0);
+    apply_page_offset(gPageOffset);
+    ensure_anim_timer();
+    invalidate_page_area(gDlg);
 }
 
 // --- page text (GDI+) ------------------------------------------------------
@@ -480,7 +643,7 @@ void draw_page(Graphics& g) {
         hint(g, 137, L"新建一个分组、改名，再为它填关键词；越靠前的分组优先级越高");
         ln(g, CONTENT_X, 396, CONTENT_R, 396, C_BORDER, 190);
         txt(g, L"关键词", CONTENT_X, 408, 100, 20, 10.5f, true, C_TEXT);
-        hint(g, 518, L"用逗号分隔多个关键词，按顺序匹配图标名称；留空则不参与自动分类");
+        hint(g, 518, L"关键词用逗号分隔；导出为 JSON 可分享，导入会替换全部分组；扩展名/文件夹规则可在文件中调整");
         break;
     case PAGE_GENERAL:
         section(g, 114, L"启动与桌面");
@@ -513,7 +676,7 @@ void draw_page(Graphics& g) {
     case PAGE_ABOUT:
         badge(g, L"XU", CONTENT_X, 120, 48, 48, 12, col(C_ACCENT), 15.0f);
         txt(g, L"XiaoU Desk · 小U桌面", CONTENT_X + 62, 122, 400, 26, 16.0f, true, C_TEXT);
-        txt(g, L"版本 1.2.4 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
+        txt(g, L"版本 1.2.6 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
         ln(g, CONTENT_X, 188, CONTENT_R, 188, C_BORDER, 190);
         info_row(g, 204, L"实现", L"C++17 · Win32 API · GDI+");
         info_row(g, 230, L"窗口", L"独立分层窗口 · 逐像素 Alpha · 亚克力玻璃绘制");
@@ -521,8 +684,11 @@ void draw_page(Graphics& g) {
         info_row(g, 282, L"配置", L"%APPDATA%\\DesktopButler-Native\\config-v3.json");
         info_row(g, 308, L"依赖", L"仅 Windows 系统 DLL，单文件绿色运行");
         txt(g, L"把桌面图标收进一块亚克力玻璃框里：不改动原文件，不重启 Explorer，\n"
-               L"右键、拖拽、多标签叠加都尽量贴近 Windows 原生的手感。",
-            CONTENT_X, 352, 610, 48, 10.0f, false, C_SUB);
+               L"右键、拖拽、多标签叠加都尽量贴近 Windows 原生的手感。\n"
+               L"默认按 聊天 / 游戏 / 文件夹 / 文档 / 图片 / 其他文件 分类；\n"
+               L"默认开启“只显示软件”，桌面图标隐藏，文件本身不移动、不删除。\n"
+               L"分类规则可导出为 JSON 分享，导入即可套用别人的标准。",
+            CONTENT_X, 352, 610, 88, 10.0f, false, C_SUB);
         break;
     case PAGE_CREATOR:
         txt(g, L"XiaoU Studio  ·  Designed & Built with WorkBuddy", CONTENT_X, 120, 610, 28, 13.5f, true, C_TEXT);
@@ -565,7 +731,7 @@ void paint_all(Graphics& g, int w, int h) {
     g.FillPath(&logo, &lp);
     badge(g, L"XU", 24, 26, 36, 36, 10, Color(0, 255, 255, 255), 12.0f);
     txt(g, L"XiaoU Desk", 72, 26, 130, 24, 13.0f, true, 0xFFFFFF, StringAlignmentNear, true);
-    txt(g, L"设置中心  ·  v1.2.4", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
+    txt(g, L"设置中心  ·  v1.2.6", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
     ln(g, 20, 88, 180, 88, 0xFFFFFF, 28);
 
     // nav items
@@ -575,8 +741,9 @@ void paint_all(Graphics& g, int w, int h) {
             rr(g, 14, y, 172, NAV_ITEM_H, 10,
                Color(52, (BYTE)((C_ACCENT >> 16) & 0xFF), (BYTE)((C_ACCENT >> 8) & 0xFF), (BYTE)(C_ACCENT & 0xFF)));
             rr(g, 14, y + 10, 3, 22, 2, col(C_ACCENT));
-        } else if (i == gNavHover) {
-            rr(g, 14, y, 172, NAV_ITEM_H, 10, Color(20, 255, 255, 255));
+        } else if (gNavHoverAnim[i] > 0.01f) {
+            rr(g, 14, y, 172, NAV_ITEM_H, 10,
+               Color((BYTE)(20.0f * gNavHoverAnim[i]), 255, 255, 255));
         }
         DWORD nc = (i == gPage) ? 0xFFFFFF : 0xC7D2E2;
         badge(g, NAV_BADGE[i], 26, y + 9, 24, 24, 7,
@@ -587,9 +754,15 @@ void paint_all(Graphics& g, int w, int h) {
     txt(g, L"Native  ·  Win32  ·  GDI+", 20, h - 36, 170, 20, 9.0f, false, 0x8FA0BA,
         StringAlignmentNear, true);
 
-    // page header
-    txt(g, PAGE_TITLE[gPage], 224, 24, 640, 30, 18.0f, true, C_TEXT);
-    txt(g, PAGE_SUB[gPage], 224, 57, 640, 22, 10.0f, false, C_SUB, StringAlignmentNear, true);
+    // page header (slides in with the page content)
+    {
+        GraphicsState st = g.Save();
+        g.SetClip(RectF((REAL)NAV_W, 0.0f, (REAL)(w - NAV_W), (REAL)CARD_Y));
+        g.TranslateTransform((REAL)gPageOffset, 0.0f);
+        txt(g, PAGE_TITLE[gPage], 224, 24, 640, 30, 18.0f, true, C_TEXT);
+        txt(g, PAGE_SUB[gPage], 224, 57, 640, 22, 10.0f, false, C_SUB, StringAlignmentNear, true);
+        g.Restore(st);
+    }
 
     // card
     for (int i = 3; i >= 1; --i)
@@ -597,7 +770,13 @@ void paint_all(Graphics& g, int w, int h) {
     rr(g, CARD_X, CARD_Y, CARD_W, CARD_H, 14, col(C_CARD));
     rr_line(g, CARD_X + 0.5f, CARD_Y + 0.5f, CARD_W - 1, CARD_H - 1, 14, col(C_BORDER));
 
-    draw_page(g);
+    {
+        GraphicsState st = g.Save();
+        g.SetClip(RectF((REAL)CARD_X, (REAL)CARD_Y, (REAL)CARD_W, (REAL)CARD_H));
+        g.TranslateTransform((REAL)gPageOffset, 0.0f);
+        draw_page(g);
+        g.Restore(st);
+    }
 
     // footer separator
     ln(g, CARD_X, H - 66, CARD_X + CARD_W, H - 66, C_BORDER, 190);
@@ -678,8 +857,8 @@ int nav_at(int x, int y) {
 HWND owner_button_at(POINT p) {
     HWND hit = nullptr;
     for (const auto& e : gCtlPage) {
-        if (!is_owner_button(e.first) || (e.second != -1 && e.second != gPage)) continue;
-        HWND c = GetDlgItem(gDlg, e.first);
+        if (!is_owner_button(e.id) || (e.page != -1 && e.page != gPage)) continue;
+        HWND c = GetDlgItem(gDlg, e.id);
         if (!c || !IsWindowVisible(c)) continue;
         RECT r{}; GetWindowRect(c, &r);
         if (PtInRect(&r, p)) { hit = c; break; }
@@ -702,8 +881,14 @@ void track_hover(HWND hwnd) {
     HWND bh = ours ? owner_button_at(p) : nullptr;
     if (nav != gNavHover) {
         gNavHover = nav;
-        RECT nr{ 10, NAV_Y0 - 4, 190, NAV_Y0 + PAGE_COUNT * NAV_STEP + 4 };
-        InvalidateRect(hwnd, &nr, FALSE);
+        if (gCfg && gCfg->settings.animations) {
+            ensure_anim_timer();
+        } else {
+            for (int i = 0; i < PAGE_COUNT; ++i)
+                gNavHoverAnim[i] = (i == nav && i != gPage) ? 1.0f : 0.0f;
+            RECT nr{ 10, NAV_Y0 - 4, 190, NAV_Y0 + PAGE_COUNT * NAV_STEP + 4 };
+            InvalidateRect(hwnd, &nr, FALSE);
+        }
     }
     if (bh != gBtnHover) {
         if (gBtnHover) InvalidateRect(gBtnHover, nullptr, FALSE);
@@ -768,6 +953,9 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         button(L"＋ 新建", 462, 162, 100, 30, IDC_GROUP_NEW);
         button(L"－ 删除", 462, 200, 100, 30, IDC_GROUP_DEL);
         button(L"按规则重新分类", 462, 244, 200, 32, IDC_CLASSIFY);
+        button(L"导出规则", 668, 162, 160, 32, IDC_RULES_EXPORT);
+        button(L"导入规则", 668, 200, 160, 32, IDC_RULES_IMPORT);
+        button(L"恢复默认", 668, 238, 160, 32, IDC_RULES_RESET);
         label(L"名称", 462, 294, 44);
         ctl(L"EDIT", L"", WS_BORDER | WS_TABSTOP, 510, 290, 200, 26, IDC_GROUP_NAME);
         ctl(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | WS_TABSTOP,
@@ -775,11 +963,11 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         // ---- page 2: general
         gBuildPage = PAGE_GENERAL;
-        checkbox(L"隐藏桌面原生图标", CONTENT_X, 170, 300, 26, IDC_HIDE_NATIVE);
+        checkbox(L"只显示软件（隐藏桌面图标）", CONTENT_X, 170, 300, 26, IDC_HIDE_NATIVE);
         checkbox(L"仅桌面层级（不遮挡其它应用）", 528, 170, 328, 26, IDC_DESKTOP_ONLY);
         checkbox(L"开机自动启动", CONTENT_X, 204, 300, 26, IDC_AUTOSTART);
         checkbox(L"框靠近时自动吸附", CONTENT_X, 238, 300, 26, IDC_SNAP);
-        checkbox(L"拖拽与落位动画", 556, 238, 280, 26, IDC_ANIM);
+        checkbox(L"界面与拖拽动画", 556, 238, 280, 26, IDC_ANIM);
         button(L"打开配置目录", CONTENT_X, 324, 150, 32, IDC_OPEN_CONFIG);
         button(L"查看使用说明", 388, 324, 150, 32, IDC_OPEN_HELP);
         checkbox(L"未命中规则时调用 AI 分类", CONTENT_X, 418, 300, 26, IDC_AI_ENABLED);
@@ -900,6 +1088,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER:
         if (wp == IDT_HOVER) track_hover(hwnd);
+        else if (wp == IDT_ANIM) settings_anim_tick(hwnd);
         return 0;
     case WM_MOUSEMOVE:
         return 0;   // hover is polled by IDT_HOVER, see track_hover()
@@ -977,6 +1166,59 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             fill_frame_combo(); fill_group_list(); show_frame_fields(); show_group_fields();
             MessageBoxW(hwnd, L"已按分类规则重新分配所有图标。", L"完成", MB_OK | MB_ICONINFORMATION);
             return 0;
+        case IDC_RULES_EXPORT: {
+            commit_group_fields();
+            std::wstring path = pick_rules_file(true);
+            if (path.empty()) return 0;
+            std::string err;
+            if (!export_rules_file(*gCfg, path, err)) {
+                std::wstring msg = L"导出失败：\n" + desk::utf8_to_wide(err);
+                MessageBoxW(hwnd, msg.c_str(), L"导出分类规则", MB_OK | MB_ICONWARNING);
+            } else {
+                MessageBoxW(hwnd, L"分类规则已导出，可以把这份 JSON 文件分享给别人。",
+                            L"导出成功", MB_OK | MB_ICONINFORMATION);
+            }
+            return 0;
+        }
+        case IDC_RULES_IMPORT: {
+            commit_group_fields();
+            std::wstring path = pick_rules_file(false);
+            if (path.empty()) return 0;
+            if (MessageBoxW(hwnd,
+                    L"导入会替换当前的全部分组、关键词、扩展名和文件夹规则，并重新分类所有项目。\n\n"
+                    L"不会移动或删除你的文件。是否继续？",
+                    L"导入分类规则", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+            std::string err;
+            if (!import_rules_file(path, *gCfg, err)) {
+                std::wstring msg = L"导入失败：\n" + desk::utf8_to_wide(err);
+                MessageBoxW(hwnd, msg.c_str(), L"导入分类规则", MB_OK | MB_ICONWARNING);
+                return 0;
+            }
+            save_config(*gCfg);
+            gFrame = 0;
+            gGroup = 0;
+            fill_frame_combo(); fill_group_list(); show_frame_fields(); show_group_fields();
+            if (gHooks.on_rebuild) gHooks.on_rebuild();
+            MessageBoxW(hwnd, L"已导入分类规则，并重新分类所有项目。", L"导入完成",
+                        MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        case IDC_RULES_RESET: {
+            commit_group_fields();
+            if (MessageBoxW(hwnd,
+                    L"恢复默认会把分类替换为：聊天、游戏、文件夹、文档、图片、其他文件，\n"
+                    L"并重新分类所有项目。\n\n当前自定义规则会被替换，是否继续？",
+                    L"恢复默认分类", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+            apply_default_profile(*gCfg);
+            save_config(*gCfg);
+            gFrame = 0;
+            gGroup = 0;
+            fill_frame_combo(); fill_group_list(); show_frame_fields(); show_group_fields();
+            if (gHooks.on_rebuild) gHooks.on_rebuild();
+            MessageBoxW(hwnd, L"已恢复默认分类，并重新分类所有项目。", L"恢复完成",
+                        MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
         case IDC_OPEN_CONFIG:
         case IDC_ABOUT_CONFIG: open_config_dir(); return 0;
         case IDC_OPEN_HELP:
@@ -1018,6 +1260,10 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DESTROY:
         KillTimer(hwnd, IDT_HOVER);
+        KillTimer(hwnd, IDT_ANIM);
+        gAnimTimerOn = false;
+        gPageAnimActive = false;
+        gPageOffset = 0;
         if (gFont) { DeleteObject(gFont); gFont = nullptr; }
         if (gWhiteBrush) { DeleteObject(gWhiteBrush); gWhiteBrush = nullptr; }
         if (gFieldBrush) { DeleteObject(gFieldBrush); gFieldBrush = nullptr; }
@@ -1053,8 +1299,14 @@ void show(HINSTANCE inst, HWND parent, AppConfig& cfg, const Hooks& hooks) {
     gPage = PAGE_APPEARANCE;
     gNavHover = gNavDown = -1;
     gBtnHover = nullptr;
+    gPageAnimActive = false;
+    gPageAnimFrom = PAGE_APPEARANCE;
+    gPageAnimT0 = 0;
+    gPageOffset = 0;
+    gAnimTimerOn = false;
+    for (int i = 0; i < PAGE_COUNT; ++i) gNavHoverAnim[i] = 0.0f;
 
-    DWORD style = WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE;
+    DWORD style = WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN;
     DWORD ex = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
     RECT adj{ 0, 0, W, H };
     AdjustWindowRectEx(&adj, style, FALSE, ex);

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <cmath>
 #include <cwchar>
 #include <queue>
 #include <string>
@@ -92,6 +93,15 @@ struct Frame {
     float landP = 1.0f;
     DWORD landT0 = 0;
     int scrollRow = 0;        // top visible row of the virtual grid (wheel scrolling)
+
+    // Smooth collapse / expand. The target state is fr.collapsed; while this
+    // runs the window height is interpolated and the frames below follow.
+    bool collapseAnim = false;
+    DWORD collapseT0 = 0;
+    int collapseFromH = 0;
+    int collapseToH = 0;
+    std::vector<int> collapseFollowers;
+    std::vector<int> collapseFollowerFromY;
 
     // Desktop-style multi-selection. Indexes refer to the active tab's group.
     std::vector<int> selected;
@@ -189,6 +199,10 @@ static GhostAnim gGhostAnim;
 static GuideState gGuideSt;
 static SnapResult gLastSnap;
 static DragSnapState gDragSnap;
+
+static float clamp01(float p) { return p < 0.0f ? 0.0f : (p > 1.0f ? 1.0f : p); }
+static float ease_out(float p) { float q = 1.0f - p; return 1.0f - q * q * q; }
+static void ensure_anim_timer();
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -452,6 +466,20 @@ static void redraw(Frame& f) {
     const FrameCfg& fr = gCfg.frames[f.frameIndex];
     int gi = active_tab_group(fr);
     SIZE s = frame_size(fr);
+    int drawW = s.cx, drawH = s.cy;
+    float arrowP = fr.collapsed ? 1.0f : 0.0f;
+    if (f.collapseAnim) {
+        RECT rc{};
+        if (GetWindowRect(f.hwnd, &rc)) {
+            if (rc.right > rc.left) drawW = rc.right - rc.left;
+            if (rc.bottom > rc.top) drawH = rc.bottom - rc.top;
+        }
+        const int tc = (int)fr.tabs.size();
+        const int fullH = ui::frame_height(fr.rows, tc);
+        const int collapsedH = ui::TITLE_H + (tc > 1 ? ui::TAB_H : 0) + ui::SHADOW;
+        if (fullH > collapsedH)
+            arrowP = clamp01((float)(fullH - drawH) / (float)(fullH - collapsedH));
+    }
     int hover = -1, drag = -1;
     std::vector<int> map;
     std::vector<ui::Tile> tiles;
@@ -479,13 +507,14 @@ static void redraw(Frame& f) {
         marquee.top = std::min(r.top, r.bottom);
         marquee.bottom = std::max(r.top, r.bottom);
     }
-    ui::paint_layered(f.hwnd, s.cx, s.cy, [&](HDC hdc) {
-        ui::draw_frame(hdc, s.cx, s.cy, title, fr.theme, fr.custom_color, fr.use_custom,
+    ui::paint_layered(f.hwnd, drawW, drawH, [&](HDC hdc) {
+        ui::draw_frame(hdc, drawW, drawH, title, fr.theme, fr.custom_color, fr.use_custom,
                        fr.opacity, fr.collapsed, tab_labels(fr), tiles,
                        hover, drag, f.dropActive, f.tabBtnHover,
                        f.pulse, f.landTile, f.landP,
                        f.scrollRow, totalRows, fr.rows,
-                       selectedTiles, f.marqueeActive ? &marquee : nullptr);
+                       selectedTiles, f.marqueeActive ? &marquee : nullptr,
+                       f.collapseAnim, arrowP);
     });
 }
 
@@ -576,21 +605,27 @@ static bool is_below(const RECT& upper, const RECT& lower) {
 
 // Collapsing / expanding a frame changes its height. Move the whole vertical
 // chain below it by the same delta so snapped frames stay glued together and
-// no empty gap (or overlap) is left behind.
+// no empty gap (or overlap) is left behind. With animations on, both the frame
+// height and the followers are interpolated over ~220 ms.
 static void toggle_collapsed(Frame& f) {
     if (f.frameIndex < 0 || f.frameIndex >= (int)gCfg.frames.size() || !f.hwnd) return;
+    // One collapse at a time. Clicking the same frame again is allowed and
+    // reverses its animation from the current height.
+    for (auto& ff : gFrames)
+        if (ff.collapseAnim && &ff != &f) return;
     RECT oldRect{};
     if (!GetWindowRect(f.hwnd, &oldRect)) return;
+    const int oldH = oldRect.bottom - oldRect.top;
     FrameCfg& fr = gCfg.frames[f.frameIndex];
     fr.collapsed = !fr.collapsed;
-    int delta = frame_size(fr).cy - (oldRect.bottom - oldRect.top);
+    const int targetH = frame_size(fr).cy;
+    const int delta = targetH - oldH;
 
     std::vector<RECT> rectByFi(gCfg.frames.size());
     for (auto& ff : gFrames) {
         if (ff.frameIndex < 0 || ff.frameIndex >= (int)gCfg.frames.size() || !ff.hwnd) continue;
         GetWindowRect(ff.hwnd, &rectByFi[ff.frameIndex]);
     }
-
     std::vector<bool> seen(gCfg.frames.size(), false);
     std::vector<int> moved;
     std::queue<int> q;
@@ -605,13 +640,32 @@ static void toggle_collapsed(Frame& f) {
             q.push(j);
         }
     }
+    std::vector<int> followerY;
+    followerY.reserve(moved.size());
+    for (int fi : moved) {
+        Frame* lower = frame_by_index(fi);
+        RECT rc{};
+        followerY.push_back(lower && GetWindowRect(lower->hwnd, &rc) ? rc.top : gCfg.frames[fi].y);
+    }
 
-    if (delta != 0)
-        for (int fi : moved) gCfg.frames[fi].y += delta;
-    if (Frame* self = frame_by_index(f.frameIndex)) position_frame(*self);
-    for (int fi : moved)
-        if (Frame* lower = frame_by_index(fi)) position_frame(*lower);
-    save_config(gCfg);
+    if (!gCfg.settings.animations || delta == 0) {
+        for (size_t i = 0; i < moved.size(); ++i)
+            gCfg.frames[moved[i]].y = followerY[i] + delta;
+        if (Frame* self = frame_by_index(f.frameIndex)) position_frame(*self);
+        for (int fi : moved)
+            if (Frame* lower = frame_by_index(fi)) position_frame(*lower);
+        save_config(gCfg);
+        return;
+    }
+
+    f.collapseAnim = true;
+    f.collapseT0 = GetTickCount();
+    f.collapseFromH = oldH;
+    f.collapseToH = targetH;
+    f.collapseFollowers = std::move(moved);
+    f.collapseFollowerFromY = std::move(followerY);
+    ensure_anim_timer();
+    redraw(f);
 }
 
 static void redraw_all() { for (auto& f : gFrames) redraw(f); }
@@ -621,14 +675,11 @@ static void save_and_redraw() { save_config(gCfg); redraw_all(); }
 // Animation clock (one 16 ms timer on the message-only main window, so it also
 // runs while Windows owns the modal HTCAPTION move loop).
 // ---------------------------------------------------------------------------
-static float clamp01(float p) { return p < 0.0f ? 0.0f : (p > 1.0f ? 1.0f : p); }
-static float ease_out(float p) { float q = 1.0f - p; return 1.0f - q * q * q; }
-
 static bool anim_busy() {
     if (gGhostAnim.active) return true;
     if (gGuideSt.alpha > 0.001f) return true;
     for (auto& f : gFrames)
-        if (f.pulse > 0.001f || f.landP < 0.999f) return true;
+        if (f.collapseAnim || f.pulse > 0.001f || f.landP < 0.999f) return true;
     return false;
 }
 static void ensure_anim_timer() {
@@ -729,6 +780,35 @@ static void land_tile(int fi, int tile) {
     redraw(*f);
 }
 
+static void tick_collapse(Frame& f, DWORD now) {
+    if (!f.collapseAnim || f.frameIndex < 0 || f.frameIndex >= (int)gCfg.frames.size()) return;
+    FrameCfg& fr = gCfg.frames[f.frameIndex];
+    const float p = clamp01((float)(now - f.collapseT0) / 220.0f);
+    const bool done = p >= 1.0f;
+    const float e = done ? 1.0f : ease_out(p);
+    SIZE s = frame_size(fr);
+    int h = done ? f.collapseToH
+                 : f.collapseFromH + (int)std::lround((f.collapseToH - f.collapseFromH) * e);
+    SetWindowPos(f.hwnd, nullptr, fr.x, fr.y, s.cx, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    const int delta = f.collapseToH - f.collapseFromH;
+    for (size_t k = 0; k < f.collapseFollowers.size(); ++k) {
+        int fi = f.collapseFollowers[k];
+        Frame* lower = frame_by_index(fi);
+        if (!lower || fi < 0 || fi >= (int)gCfg.frames.size()) continue;
+        FrameCfg& lc = gCfg.frames[fi];
+        int y = done ? f.collapseFollowerFromY[k] + delta
+                     : f.collapseFollowerFromY[k] + (int)std::lround((float)delta * e);
+        lc.y = y;
+        SIZE ls = frame_size(lc);
+        SetWindowPos(lower->hwnd, nullptr, lc.x, y, ls.cx, ls.cy,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    if (done) {
+        f.collapseAnim = false;
+        save_config(gCfg);
+    }
+}
+
 static void anim_tick() {
     DWORD now = GetTickCount();
     if (gGhostAnim.active) {
@@ -750,6 +830,10 @@ static void anim_tick() {
 
     for (auto& f : gFrames) {
         bool changed = false;
+        if (f.collapseAnim) {
+            tick_collapse(f, now);
+            changed = true;
+        }
         if (f.pulse > 0.0f) {
             float p = clamp01((float)(now - f.pulseT0) / 360.0f);
             f.pulse = (p >= 1.0f) ? 0.0f : 1.0f - p;
@@ -862,7 +946,7 @@ static void first_run_setup() {
     gCfg = default_config();
     auto files = desk::enum_desktop_files();
     for (const auto& p : files) {
-        int gi = classify_group(desk::display_name(p), desk::classify_evidence(p), gCfg);
+        int gi = classify_path(p, gCfg);
         if (gi < 0) gi = (int)gCfg.groups.size() - 1;
         DeskItem di; di.path = desk::wide_to_utf8(p);
         gCfg.groups[gi].items.push_back(di);
@@ -1177,7 +1261,7 @@ static void show_group_menu(HWND hwnd, int fi, POINT pt) {
         L"把当前分类拆成独立框（或拖标签出框）");
     if (gCfg.frames.size() > 1) AppendMenuW(menu, MF_STRING, IDM_DELETE_GROUP, L"删除当前框");
     AppendMenuW(menu, MF_STRING, IDM_NATIVE_ICONS,
-                gCfg.settings.hide_native_icons ? L"显示桌面原生图标" : L"隐藏桌面原生图标");
+                gCfg.settings.hide_native_icons ? L"显示桌面图标" : L"只显示软件（隐藏桌面图标）");
     AppendMenuW(menu, MF_STRING, IDM_PURE_MODE,
                 gPureMode ? L"退出纯净壁纸模式" : L"纯净壁纸模式\tCtrl+Shift+D");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1588,7 +1672,7 @@ static void show_tray_menu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_NEW_FRAME, L"新建收纳框");
     AppendMenuW(menu, MF_STRING, IDM_NATIVE_ICONS,
-                gCfg.settings.hide_native_icons ? L"显示桌面原生图标" : L"隐藏桌面原生图标");
+                gCfg.settings.hide_native_icons ? L"显示桌面图标" : L"只显示软件（隐藏桌面图标）");
     AppendMenuW(menu, MF_STRING, IDM_PURE_MODE,
                 gPureMode ? L"退出纯净壁纸模式" : L"纯净壁纸模式\tCtrl+Shift+D");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -2309,16 +2393,13 @@ static void classify_all() {
         for (const auto& q : all) if (q == p) { found = true; break; }
         if (!found) all.push_back(p);
     }
-    int fallbackGroup = -1;
-    for (size_t gi = 0; gi < gCfg.groups.size(); ++gi)
-        if (gCfg.groups[gi].keywords.empty() && fallbackGroup < 0) fallbackGroup = (int)gi;
+    int fallbackGroup = fallback_group_index(gCfg);
 
     std::vector<int> picks(all.size(), -1);
     std::vector<std::wstring> unknownNames;
     std::vector<size_t> unknownAt;
     for (size_t i = 0; i < all.size(); ++i) {
-        picks[i] = classify_group(desk::display_name(all[i]),
-                                 desk::classify_evidence(all[i]), gCfg);
+        picks[i] = classify_path(all[i], gCfg);
         if (picks[i] == fallbackGroup && gCfg.ai.enabled) {
             unknownNames.push_back(desk::display_name(all[i]));
             unknownAt.push_back(i);
@@ -2517,6 +2598,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     (void)nCmdShow;
     gInst = hInst;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HANDLE singleInstance = CreateMutexW(nullptr, FALSE, L"Local\\XiaoUDeskSingleInstance");
+    if (singleInstance && GetLastError() == ERROR_ALREADY_EXISTS) {
+        MessageBoxW(nullptr,
+            L"已经有一个 XiaoU Desk 在运行了。\n\n请使用已打开的程序，或先关掉它再启动。",
+            L"XiaoU Desk · 已有程序运行",
+            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+        CloseHandle(singleInstance);
+        return 0;
+    }
     InitCommonControls();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -2564,5 +2654,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     gShell.release();
     Gdiplus::GdiplusShutdown(gGdiplusToken);
     CoUninitialize();
+    if (singleInstance) CloseHandle(singleInstance);
     return 0;
 }
