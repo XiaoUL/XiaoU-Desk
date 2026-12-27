@@ -41,6 +41,11 @@ void reveal(const std::wstring& path);
 void set_native_icons_visible(bool visible);
 bool native_icons_visible();
 
+// Position the desktop icons for the given files at a screen point (the icons
+// are centered on that point). Used when the user drags an item out of a frame
+// onto the desktop so Explorer does not restore its old desktop position.
+bool position_desktop_icons(const std::vector<std::wstring>& paths, POINT screenPoint);
+
 // Screen point is over the bare desktop (used for double-click pure mode).
 bool is_empty_desktop_point(POINT pt);
 

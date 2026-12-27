@@ -1492,7 +1492,8 @@ static void move_items_to_group(int srcGroup, const std::vector<int>& indices, i
 // Move selected items out of a group. Items that were physically moved into
 // the library go back to their original desktop path; untracked references are
 // simply removed from the frame. Failed moves stay in the frame.
-static int move_group_items_to_desktop(int gi, std::vector<int> chosen) {
+static int move_group_items_to_desktop(int gi, std::vector<int> chosen,
+                                       const POINT* dropScreen = nullptr) {
     if (gi < 0 || gi >= (int)gCfg.groups.size()) return 0;
     auto& items = gCfg.groups[gi].items;
     std::sort(chosen.begin(), chosen.end());
@@ -1503,6 +1504,7 @@ static int move_group_items_to_desktop(int gi, std::vector<int> chosen) {
     if (chosen.empty()) return 0;
 
     std::vector<int> remove;
+    std::vector<std::wstring> placed;
     int movedOut = 0;
     std::vector<std::wstring> failures;
     for (int idx : chosen) {
@@ -1514,6 +1516,7 @@ static int move_group_items_to_desktop(int gi, std::vector<int> chosen) {
         std::wstring target, err;
         if (move_item_to_desktop(gCfg, it, target, err)) {
             remove.push_back(idx);
+            placed.push_back(target);
             ++movedOut;
         } else {
             failures.push_back(desk::display_name(desk::utf8_to_wide(it.path)) +
@@ -1523,6 +1526,8 @@ static int move_group_items_to_desktop(int gi, std::vector<int> chosen) {
     for (int i = (int)remove.size() - 1; i >= 0; --i)
         items.erase(items.begin() + remove[i]);
     if (!remove.empty()) {
+        if (dropScreen && !placed.empty())
+            desk::position_desktop_icons(placed, *dropScreen);
         for (auto& fr : gCfg.frames)
             for (int tab : fr.tabs)
                 if (tab == gi) fit_rows(fr);
@@ -2276,8 +2281,10 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 };
                 if (targets.empty()) {
                     // Dropped on bare desktop -> physically move the selection
-                    // back to its original desktop path, not just hide it.
-                    move_group_items_to_desktop(gi, drag);
+                    // back to its original desktop path, not just hide it, and
+                    // put the new desktop icons at the drop point.
+                    if (desk::is_empty_desktop_point(screen))
+                        move_group_items_to_desktop(gi, drag, &screen);
                 } else if (targets.size() == 1) {
                     int tfi = targets[0];
                     gDrop = PendingDrop{};

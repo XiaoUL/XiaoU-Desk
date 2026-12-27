@@ -2,6 +2,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shlguid.h>
+#include <exdisp.h>
 #include <algorithm>
 #include <cwchar>
 #include <map>
@@ -131,6 +132,50 @@ HICON default_icon() {
 }
 
 } // namespace
+
+// Get the shell folder view that belongs to the desktop. The desktop icons
+// themselves live in Explorer's process, so IFolderView2 is the only supported
+// way to move an icon to a specific screen position.
+static IFolderView2* desktop_folder_view() {
+    IShellWindows* sw = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_IShellWindows, (void**)&sw)) || !sw)
+        return nullptr;
+
+    IFolderView2* result = nullptr;
+    VARIANT vloc{};
+    vloc.vt = VT_I4;
+    vloc.lVal = CSIDL_DESKTOP;
+    VARIANT vempty{};
+    vempty.vt = VT_EMPTY;
+    long hwnd = 0;
+    IDispatch* disp = nullptr;
+    if (SUCCEEDED(sw->FindWindowSW(&vloc, &vempty, SWC_DESKTOP, &hwnd,
+                                   SWFO_NEEDDISPATCH, &disp))) {
+        IShellBrowser* browser = nullptr;
+        IServiceProvider* sp = nullptr;
+        if (SUCCEEDED(sw->QueryInterface(IID_IServiceProvider, (void**)&sp)) && sp) {
+            sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&browser);
+            sp->Release();
+        }
+        if (!browser && disp &&
+            SUCCEEDED(disp->QueryInterface(IID_IServiceProvider, (void**)&sp)) && sp) {
+            sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&browser);
+            sp->Release();
+        }
+        if (browser) {
+            IShellView* view = nullptr;
+            if (SUCCEEDED(browser->QueryActiveShellView(&view)) && view) {
+                view->QueryInterface(IID_IFolderView2, (void**)&result);
+                view->Release();
+            }
+            browser->Release();
+        }
+        if (disp) disp->Release();
+    }
+    sw->Release();
+    return result;
+}
 
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
@@ -390,6 +435,96 @@ bool is_empty_desktop_point(POINT pt) {
     GetClassNameW(under, cls, 128);
     return std::wstring(cls) == L"SysListView32" || std::wstring(cls) == L"SHELLDLL_DefView" ||
            std::wstring(cls) == L"Progman" || std::wstring(cls) == L"WorkerW";
+}
+
+bool position_desktop_icons(const std::vector<std::wstring>& paths, POINT screenPoint) {
+    if (paths.empty()) return false;
+    HWND lv = find_listview();
+    POINT client = screenPoint;
+    if (lv) ScreenToClient(lv, &client);
+    RECT viewRect{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (lv) GetClientRect(lv, &viewRect);
+
+    // Explorer sometimes needs a moment to add the moved files to the desktop
+    // view. Retry briefly; the actual icon move is not allowed to fail silently
+    // just because the shell was still refreshing.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        IFolderView2* fv = desktop_folder_view();
+        if (!fv) { Sleep(60); continue; }
+        IShellItemArray* arr = nullptr;
+        if (FAILED(fv->Items(SVGIO_ALLVIEW, IID_IShellItemArray, (void**)&arr)) || !arr) {
+            fv->Release();
+            Sleep(60);
+            continue;
+        }
+
+        std::map<std::wstring, PIDLIST_ABSOLUTE> found;
+        DWORD count = 0;
+        arr->GetCount(&count);
+        for (DWORD i = 0; i < count; ++i) {
+            IShellItem* item = nullptr;
+            if (FAILED(arr->GetItemAt(i, &item)) || !item) continue;
+            PWSTR fullPath = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &fullPath)) && fullPath) {
+                std::wstring key = lower(fullPath);
+                if (!found.count(key)) {
+                    PIDLIST_ABSOLUTE pidl = nullptr;
+                    if (SUCCEEDED(SHGetIDListFromObject(item, &pidl)) && pidl)
+                        found[key] = pidl;
+                }
+                CoTaskMemFree(fullPath);
+            }
+            item->Release();
+        }
+        arr->Release();
+
+        POINT spacing{};
+        if (FAILED(fv->GetSpacing(&spacing)) || spacing.x <= 0 || spacing.y <= 0) {
+            spacing.x = GetSystemMetrics(SM_CXICONSPACING);
+            spacing.y = GetSystemMetrics(SM_CYICONSPACING);
+        }
+        if (spacing.x <= 0) spacing.x = 80;
+        if (spacing.y <= 0) spacing.y = 80;
+
+        int cols = paths.size() <= 1 ? 1 : (paths.size() <= 4 ? 2 : 3);
+        int baseX = client.x - spacing.x / 2;
+        int baseY = client.y - spacing.y / 2;
+        int maxX = std::max((int)viewRect.left, (int)viewRect.right - (int)spacing.x);
+        int maxY = std::max((int)viewRect.top, (int)viewRect.bottom - (int)spacing.y);
+
+        std::vector<PIDLIST_ABSOLUTE> owned;
+        std::vector<PCUITEMID_CHILD> children;
+        std::vector<POINT> points;
+        size_t foundCount = 0;
+        for (size_t i = 0; i < paths.size(); ++i) {
+            auto it = found.find(lower(paths[i]));
+            if (it == found.end()) continue;
+            owned.push_back(it->second);
+            children.push_back(ILFindLastID(it->second));
+            int c = (int)i % cols;
+            int r = (int)i / cols;
+            POINT p{ baseX + c * spacing.x, baseY + r * spacing.y };
+            p.x = (LONG)std::clamp((int)p.x, (int)viewRect.left, maxX);
+            p.y = (LONG)std::clamp((int)p.y, (int)viewRect.top, maxY);
+            points.push_back(p);
+            ++foundCount;
+        }
+
+        bool positioned = false;
+        if (!children.empty()) {
+            positioned = SUCCEEDED(fv->SelectAndPositionItems(
+                (UINT)children.size(), children.data(), points.data(), SVSI_POSITIONITEM));
+        }
+        for (PIDLIST_ABSOLUTE p : owned) CoTaskMemFree(p);
+        for (const auto& kv : found) {
+            if (std::find(owned.begin(), owned.end(), kv.second) == owned.end())
+                CoTaskMemFree(kv.second);
+        }
+        fv->Release();
+        if (positioned && foundCount == paths.size()) return true;
+        if (foundCount == 0) Sleep(60);
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
