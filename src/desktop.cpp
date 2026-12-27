@@ -63,6 +63,7 @@ std::string read_bytes(const std::wstring& path) {
 std::wstring url_field(const std::wstring& path, const char* key) {
     std::string raw = read_bytes(path);
     std::string k(key);
+    for (char& c : k) c = (char)tolower((unsigned char)c);
     size_t pos = 0;
     while (pos < raw.size()) {
         size_t end = raw.find('\n', pos);
@@ -267,6 +268,44 @@ std::wstring classify_evidence(const std::wstring& path) {
     return e;
 }
 
+// Icon of a .lnk taken from its explicit icon location, then from its target.
+// Explorer does the same, but only while it can still reach those paths; a
+// shortcut to a removed program silently degrades to the blank shortcut icon.
+HICON icon_from_lnk(const std::wstring& path) {
+    IShellLinkW* sl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&sl)) || !sl) return nullptr;
+    HICON out = nullptr;
+    IPersistFile* pf = nullptr;
+    if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf)) && pf) {
+        if (SUCCEEDED(pf->Load(path.c_str(), STGM_READ))) {
+            wchar_t loc[MAX_PATH * 2]{};
+            int idx = 0;
+            if (SUCCEEDED(sl->GetIconLocation(loc, MAX_PATH * 2, &idx)) && loc[0]) {
+                wchar_t expanded[MAX_PATH * 2]{};
+                LPCWSTR src = loc;
+                if (wcschr(loc, L'%') && ExpandEnvironmentStringsW(loc, expanded, MAX_PATH * 2) > 0)
+                    src = expanded;
+                HICON big = nullptr, small = nullptr;
+                if (ExtractIconExW(src, idx, &big, &small, 1) && big) out = big;
+                if (small) DestroyIcon(small);
+            }
+            if (!out) {
+                wchar_t target[MAX_PATH * 2]{};
+                WIN32_FIND_DATAW fd{};
+                if (SUCCEEDED(sl->GetPath(target, MAX_PATH * 2, &fd, SLGP_RAWPATH)) && target[0]) {
+                    HICON big = nullptr, small = nullptr;
+                    if (ExtractIconExW(target, 0, &big, &small, 1) && big) out = big;
+                    if (small) DestroyIcon(small);
+                }
+            }
+        }
+        pf->Release();
+    }
+    sl->Release();
+    return out;
+}
+
 HICON icon_for(const std::wstring& path) {
     static std::map<std::wstring, HICON> cache;
     auto it = cache.find(path);
@@ -310,6 +349,11 @@ HICON icon_for(const std::wstring& path) {
     if (!icon && is_preview_image(path))
         icon = image_thumbnail_icon(path);
 
+    // .lnk: try its own icon location before asking the shell, which answers
+    // with the generic shortcut icon whenever the target cannot be reached.
+    if (!icon && ext_of(path) == L".lnk")
+        icon = icon_from_lnk(path);
+
     if (!icon) {
         SHFILEINFOW sfi{};
         DWORD_PTR r = SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX);
@@ -349,9 +393,75 @@ HICON icon_for(const std::wstring& path) {
     return icon;
 }
 
+// Extensions the built-in viewer can decode with GDI+ (plus the shell's own
+// decoders when a system default handler exists).
+bool is_image_path(const std::wstring& path) {
+    std::wstring e = ext_of(path);
+    if (e == L".png" || e == L".apng" || e == L".jpg" || e == L".jpeg" || e == L".jpe" ||
+        e == L".jfif" || e == L".gif" || e == L".bmp" || e == L".dib" || e == L".ico" ||
+        e == L".tif" || e == L".tiff" || e == L".webp")
+        return true;
+    return false;
+}
+
+// Spawn a command line and wait for nothing. Used for the fallbacks below.
+static bool spawn_detached(const std::wstring& cmd) {
+    if (cmd.empty()) return false;
+    std::wstring mutableCmd = cmd;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &si, &pi))
+        return false;
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return true;
+}
+
 bool launch(const std::wstring& path) {
-    HINSTANCE r = ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    return (INT_PTR)r > 32;
+    if (path.empty()) return false;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+
+    // 1. The normal route: let the shell pick the registered default handler.
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"open";
+    sei.lpFile = path.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&sei)) return true;
+    const DWORD shellErr = GetLastError();
+
+    std::wstring sys;
+    {
+        wchar_t buf[MAX_PATH]{};
+        if (GetSystemDirectoryW(buf, MAX_PATH)) sys = buf;
+    }
+
+    // 2. A registered default handler can be recorded but missing (the app was
+    //    uninstalled, a store app was removed). Images get a concrete fallback
+    //    chain so a PNG still opens on a machine with no photo app at all.
+    if (is_image_path(path)) {
+        if (!sys.empty()) {
+            // Windows Photo Viewer, still shipped as shimgvw.dll.
+            if (spawn_detached(L"\"" + sys + L"\\rundll32.exe\" \"" + sys +
+                               L"\\shimgvw.dll\",ImageView_Fullscreen \"" + path + L"\""))
+                return true;
+            // Explorer's own preview still works when the association is broken.
+            if (spawn_detached(L"\"" + sys + L"\\explorer.exe\" \"" + path + L"\""))
+                return true;
+        }
+    }
+
+    // 3. Anything else: hand it to explorer.exe, which resolves associations
+    //    through a different path than ShellExecuteEx.
+    if (!sys.empty())
+        if (spawn_detached(L"\"" + sys + L"\\explorer.exe\" \"" + path + L"\""))
+            return true;
+
+    SetLastError(shellErr);
+    return false;
 }
 
 void reveal(const std::wstring& path) {

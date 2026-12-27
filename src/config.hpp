@@ -87,6 +87,9 @@ inline int classify_group(const std::wstring& displayName, const AppConfig& cfg)
 // Full path-aware classification: directories -> folder group, file types ->
 // extension groups, shortcuts/ executables -> keyword groups, rest -> fallback.
 int classify_path(const std::wstring& path, const AppConfig& cfg);
+// True when the path is a shortcut/executable that no rule understands; such
+// entries stay on the desktop instead of being collected into the frame.
+bool is_unrecognized_shortcut(const std::wstring& path, const AppConfig& cfg);
 // Index of the group that catches everything not matched by a local rule.
 int fallback_group_index(const AppConfig& cfg);
 
@@ -107,6 +110,7 @@ std::wstring library_dir();
 struct DesktopMoveResult {
     int moved = 0;      // top-level desktop entries physically moved
     int added = 0;      // newly discovered desktop entries (moved or failed)
+    int released = 0;   // unrecognised shortcuts sent back to the desktop
     int failed = 0;
     std::vector<std::wstring> failedPaths;
 };

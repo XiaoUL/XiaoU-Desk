@@ -3281,6 +3281,10 @@ static void ingest_desktop_now() {
     std::wstring msg = L"已把 " + std::to_wstring(res.moved) + L" 个桌面项目移入收纳库";
     if (res.added > 0) msg += L"（其中新发现 " + std::to_wstring(res.added) + L" 个）";
     msg += L"。";
+    if (res.released > 0) {
+        msg += L"\n\n有 " + std::to_wstring(res.released) +
+               L" 个识别不出的快捷方式已退回桌面（收纳框只收能认出来的快捷方式）。";
+    }
     if (res.failed > 0) {
         msg += L"\n\n有 " + std::to_wstring(res.failed) +
                L" 个项目没有移动成功（可能正在使用或权限不足）：";

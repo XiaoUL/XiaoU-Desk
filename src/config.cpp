@@ -169,8 +169,18 @@ static int group_index_by_name(const AppConfig& cfg, const std::wstring& name) {
     return -1;
 }
 
+static int classify_group_ex(const std::wstring& displayName, const std::wstring& evidence,
+                             const AppConfig& cfg, bool* matched);
+static int extension_group_index(const AppConfig& cfg, const std::wstring& ext);
+
 int classify_group(const std::wstring& displayName, const std::wstring& evidence,
                    const AppConfig& cfg) {
+    return classify_group_ex(displayName, evidence, cfg, nullptr);
+}
+
+static int classify_group_ex(const std::wstring& displayName, const std::wstring& evidence,
+                             const AppConfig& cfg, bool* matched) {
+    if (matched) *matched = false;
     std::wstring low = lower_wide(evidence.empty() ? displayName : evidence);
     int fallback = fallback_group_index(cfg);
 
@@ -186,7 +196,10 @@ int classify_group(const std::wstring& displayName, const std::wstring& evidence
                      low.find(L"wegame") != std::wstring::npos;
     if (launcher) {
         int g = group_index_by_name(cfg, L"游戏");
-        if (g >= 0) return g;
+        if (g >= 0) {
+            if (matched) *matched = true;
+            return g;
+        }
     }
 
     // Longest keyword wins, so "visual studio" beats "studio" and
@@ -202,8 +215,26 @@ int classify_group(const std::wstring& displayName, const std::wstring& evidence
             bestLen = k.size(); best = (int)gi;
         }
     }
-    if (best >= 0) return best;
+    if (best >= 0) {
+        if (matched) *matched = true;
+        return best;
+    }
     return fallback >= 0 ? fallback : (cfg.groups.empty() ? -1 : 0);
+}
+
+// A shortcut/executable that no rule understands: no extension rule, no
+// launcher signal and no keyword. Those look like anonymous icons in the frame
+// (the shell only has a generic shortcut picture for them), so they are left on
+// the desktop instead of being swept into "其他文件".
+bool is_unrecognized_shortcut(const std::wstring& path, const AppConfig& cfg) {
+    if (path.empty() || cfg.groups.empty()) return false;
+    std::wstring p = normalize_path(path);
+    std::wstring ext = path_extension(p);
+    if (!launchable_extension(ext)) return false;
+    if (extension_group_index(cfg, ext) >= 0) return false;
+    bool matched = false;
+    classify_group_ex(desk::display_name(p), desk::classify_evidence(p), cfg, &matched);
+    return !matched;
 }
 
 static int folder_group_index(const AppConfig& cfg) {
@@ -848,6 +879,41 @@ static void keep_remove(AppConfig& cfg, const std::wstring& path) {
         cfg.keep_on_desktop.end());
 }
 
+// Send shortcuts that no rule understands back to where they came from. They are
+// recognised by nothing, so the frame can only draw a generic picture for them.
+// Only the catch-all group is cleaned: a shortcut that sits in a content group
+// got there by a rule that did understand it.
+static int release_unrecognized_shortcuts(AppConfig& cfg, const std::wstring& userRoot,
+                                          const std::wstring& publicRoot) {
+    (void)publicRoot;
+    int fallback = fallback_group_index(cfg);
+    if (fallback < 0 || fallback >= (int)cfg.groups.size()) return 0;
+    int released = 0;
+    DeskGroup& g = cfg.groups[fallback];
+    for (size_t i = 0; i < g.items.size();) {
+            std::wstring src = normalize_path(desk::utf8_to_wide(g.items[i].path));
+            std::wstring origin = normalize_path(desk::utf8_to_wide(g.items[i].origin));
+            if (src.empty() || origin.empty() || !is_unrecognized_shortcut(src, cfg)) { ++i; continue; }
+            if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES ||
+                desktop_source_kind(src, userRoot, special_folder(CSIDL_COMMON_DESKTOPDIRECTORY))) {
+                ++i;   // already on a desktop, or gone
+                continue;
+            }
+            std::wstring target = origin;
+            std::wstring parent = path_parent(target);
+            if (parent.empty() || GetFileAttributesW(parent.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                if (userRoot.empty()) { ++i; continue; }
+                target = userRoot + L"\\" + path_name(src);
+            }
+            target = unique_destination(target, false);
+            if (target.empty() || !move_path(src, target)) { ++i; continue; }
+            g.items.erase(g.items.begin() + i);
+            keep_add(cfg, target);
+            ++released;
+    }
+    return released;
+}
+
 void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
                                    const std::wstring& userDesktop,
                                    const std::wstring& publicDesktop,
@@ -865,6 +931,17 @@ void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
         // eligible again.
         cfg.keep_on_desktop.clear();
         changed = true;
+    }
+
+    // Shortcuts nobody recognises are not collected: give back the ones that an
+    // older version already swallowed into "其他文件" (and keep them out of the
+    // next sweep as well). Only on an explicit collect, never on auto-startup.
+    if (!honor_keep) {
+        int released = release_unrecognized_shortcuts(cfg, userRoot, publicRoot);
+        if (released > 0) {
+            result.released = released;
+            changed = true;
+        }
     }
 
     // Phase 1: move desktop paths that already exist in the frames.
@@ -933,6 +1010,9 @@ void move_desktop_items_to_library(AppConfig& cfg, DesktopMoveResult& result,
         std::wstring key = lower_wide(src);
         if (known.count(key)) continue;
         if (honor_keep && keep_has(cfg, src)) continue;
+        // Unrecognised shortcuts stay on the desktop; only files the rules
+        // actually understand are worth collecting.
+        if (is_unrecognized_shortcut(src, cfg)) continue;
         int kind = desktop_source_kind(src, userRoot, publicRoot);
         if (!kind) continue;
         DWORD attr = GetFileAttributesW(src.c_str());
