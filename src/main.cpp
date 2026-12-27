@@ -11,8 +11,11 @@
 #include <climits>
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>
 #include <cwchar>
 #include <map>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <queue>
 #include <string>
 #include <vector>
@@ -22,6 +25,7 @@
 #include "ui.hpp"
 #include "resource.h"
 #include "settings.hpp"
+#include "update.hpp"
 
 static const wchar_t* CLASS_MAIN  = L"DesktopButlerNativeMain";
 static const wchar_t* CLASS_FRAME = L"DesktopButlerNativeFrame";
@@ -29,6 +33,7 @@ static const wchar_t* CLASS_ADD   = L"DesktopButlerNativeAdd";
 static const wchar_t* CLASS_RENAME = L"DesktopButlerNativeRename";
 static const wchar_t* CLASS_GHOST = L"DesktopButlerNativeGhost";
 static const wchar_t* CLASS_GUIDE = L"DesktopButlerNativeGuide";
+static const wchar_t* CLASS_VIEWER = L"DesktopButlerNativeViewer";
 #define IDT_ANIM 77
 #define IDT_ZORDER 79
 
@@ -40,6 +45,8 @@ static const wchar_t* CLASS_GUIDE = L"DesktopButlerNativeGuide";
 #define WM_OPEN_SETTINGS (WM_USER + 7)
 #define WM_PICK_DROP     (WM_USER + 8)
 #define WM_EXTERNAL_ACTION (WM_USER + 9)
+#define WM_UPDATE_RESULT   (WM_USER + 11)
+#define WM_UPDATE_DONE     (WM_USER + 12)
 
 enum LaunchAction {
     ACT_NONE = 0,
@@ -47,8 +54,10 @@ enum LaunchAction {
     ACT_SETTINGS,
     ACT_COLLECT,
     ACT_LIBRARY,
-    ACT_RESTORE
+    ACT_RESTORE,
+    ACT_VIEW      // /view <file>: open the built-in image viewer
 };
+static std::wstring gLaunchViewPath;
 
 #define IDM_ADD            1001
 #define IDM_ARRANGE        1002
@@ -68,6 +77,8 @@ enum LaunchAction {
 #define IDM_OPEN_LIBRARY   1016
 #define IDM_RESTORE_DESKTOP 1017
 #define IDM_RENAME_ITEM    1018
+#define IDM_VIEW_IMAGE     1021   // built-in image viewer
+#define IDM_CHECK_UPDATE   1022   // 自更新
 #define IDM_NEW_FOLDER     1019
 #define IDM_NEW_TEXT       1020
 #define IDM_TAB_MOVE_BASE  2200   // move a tab into another frame
@@ -447,6 +458,7 @@ static std::vector<ui::TabLabel> tab_labels(const FrameCfg& fr) {
         ui::TabLabel tl;
         tl.name = desk::utf8_to_wide(gCfg.groups[gi].name);
         tl.active = ((int)i == fr.active);
+        tl.count = (int)gCfg.groups[gi].items.size();
         out.push_back(std::move(tl));
     }
     return out;
@@ -1214,6 +1226,74 @@ static void move_tab_to_frame(int srcFi, int tab, int dstFi) {
 // ---------------------------------------------------------------------------
 // Windows-style right-click menus (real shell menu merged with our commands)
 // ---------------------------------------------------------------------------
+static void handle_menu_command(int id);
+static void show_image_viewer(const std::wstring& path);
+static void open_item_path(const std::wstring& path);
+static bool launch_pic_app(const std::wstring& path);
+
+// ---------------------------------------------------------------------------
+// 自更新（查 GitHub Release → 下载 → 自替换 → 重启）
+// ---------------------------------------------------------------------------
+static bool gUpdBusy = false;
+static bool gUpdOk = false;
+static upd::Latest gUpdLatest;
+static std::wstring gUpdErr;
+static std::wstring gUpdTag;
+
+static DWORD WINAPI update_check_thread(LPVOID p) {
+    int mode = (int)(INT_PTR)p;
+    upd::Latest lt;
+    std::wstring err;
+    bool ok = upd::query_latest(L"XiaoUL", L"XiaoU-Desk", L"XiaoUDesk.exe", &lt, &err);
+    gUpdLatest = lt;
+    gUpdOk = ok;
+    gUpdErr = err;
+    if (gMain) PostMessageW(gMain, WM_UPDATE_RESULT, (WPARAM)mode, 0);
+    return 0;
+}
+
+static DWORD WINAPI update_apply_thread(LPVOID) {
+    std::wstring tmp = upd::temp_file(L"XiaoUDesk.new.exe");
+    std::wstring err;
+    std::wstring url = gUpdLatest.url;
+    bool ok = upd::download_to(url, tmp, &err);
+    gUpdErr = err;
+    if (gMain) PostMessageW(gMain, WM_UPDATE_DONE, ok ? 1 : 0, 0);
+    return 0;
+}
+
+static void start_update_check(bool silent) {
+    if (gUpdBusy) return;
+    gUpdBusy = true;
+    CreateThread(nullptr, 0, update_check_thread, (LPVOID)(INT_PTR)(silent ? 2 : 1), 0, nullptr);
+}
+
+
+// Real Explorer verbs (open / delete / copy / properties ...) need an owner
+// window that is actually on screen. gMain is a hidden 0x0 popup, and handing
+// it to IContextMenu::InvokeCommand made those items silently do nothing, which
+// is what made the right-click menu feel dead.
+static HWND shell_owner_window() {
+    if (gMenuFrame >= 0) {
+        for (auto& f : gFrames)
+            if (f.frameIndex == gMenuFrame && f.hwnd && IsWindowVisible(f.hwnd)) return f.hwnd;
+    }
+    for (auto& f : gFrames)
+        if (f.hwnd && IsWindowVisible(f.hwnd)) return f.hwnd;
+    return gMain;
+}
+
+// Run a popup menu and dispatch the picked id ourselves. Relying on WM_COMMAND
+// meant a click could be swallowed whenever the modal menu loop and the hidden
+// owner window got out of step.
+static void track_menu(HMENU menu, HWND owner, int x, int y, UINT extraFlags) {
+    int cmd = (int)TrackPopupMenuEx(
+        menu, TPM_LEFTALIGN | TPM_TOPALIGN | extraFlags | TPM_RETURNCMD,
+        x, y, owner, nullptr);
+    DestroyMenu(menu);
+    if (cmd) handle_menu_command(cmd);
+}
+
 static void show_group_menu(HWND hwnd, int fi, POINT pt);
 static void show_assign_menu(HWND hwnd, int fi, POINT pt);
 
@@ -1276,6 +1356,9 @@ static void show_item_menu(HWND hwnd, int fi, int itemIndex, POINT pt) {
         AppendMenuW(menu, MF_STRING, IDM_REVEAL_ITEM, L"打开文件所在的位置");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
+    if (paths.size() == 1 && desk::is_image_path(paths[0]))
+        InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, IDM_VIEW_IMAGE,
+                    L"用内置看图打开");
     AppendMenuW(menu, MF_STRING, IDM_COPY_PATH,
                 paths.size() > 1 ? L"复制所选文件路径" : L"复制文件路径");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1316,9 +1399,7 @@ static void show_item_menu(HWND hwnd, int fi, int itemIndex, POINT pt) {
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置…");
 
     SetForegroundWindow(hwnd);
-    TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-                     pt.x, pt.y, gMain, nullptr);
-    DestroyMenu(menu);
+    track_menu(menu, gMain, pt.x, pt.y, TPM_RIGHTBUTTON);
     gShell.release();
 }
 
@@ -1376,9 +1457,7 @@ static void show_group_menu(HWND hwnd, int fi, POINT pt) {
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
     SetForegroundWindow(hwnd);
-    TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-                     pt.x, pt.y, gMain, nullptr);
-    DestroyMenu(menu);
+    track_menu(menu, gMain, pt.x, pt.y, TPM_RIGHTBUTTON);
     gShell.release();
 }
 
@@ -1401,9 +1480,7 @@ static void show_assign_menu(HWND hwnd, int fi, POINT pt) {
         }
     }
     SetForegroundWindow(hwnd);
-    TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON,
-                     pt.x, pt.y, gMain, nullptr);
-    DestroyMenu(menu);
+    track_menu(menu, gMain, pt.x, pt.y, TPM_LEFTBUTTON);
 }
 
 // Right-click on a tab: the discoverable counterpart of "drag the frame onto another".
@@ -1439,9 +1516,7 @@ static void show_tab_menu(HWND hwnd, int fi, int tab, POINT pt) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"分类与规则设置…");
     SetForegroundWindow(hwnd);
-    TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-                     pt.x, pt.y, gMain, nullptr);
-    DestroyMenu(menu);
+    track_menu(menu, gMain, pt.x, pt.y, TPM_RIGHTBUTTON);
 }
 
 static void handle_menu_command(int id);
@@ -1787,7 +1862,7 @@ static void handle_menu_command(int id) {
             reveal_current_selection();
             return;
         }
-        gShell.invoke(gMain, id);
+        gShell.invoke(shell_owner_window(), id);
         return;
     }
     if (id >= IDM_ASSIGN_BASE && id < IDM_SHELL_BASE) {
@@ -1856,7 +1931,19 @@ static void handle_menu_command(int id) {
         if (gi >= 0)
             for (int idx : chosen)
                 if (idx >= 0 && idx < (int)gCfg.groups[gi].items.size())
-                    desk::launch(desk::utf8_to_wide(gCfg.groups[gi].items[idx].path));
+                    open_item_path(desk::utf8_to_wide(gCfg.groups[gi].items[idx].path));
+        break;
+    }
+    case IDM_VIEW_IMAGE: {
+        int gi = active_group_for_frame(gMenuFrame);
+        std::vector<int> chosen = current_menu_selection();
+        if (gi >= 0 && !chosen.empty()) {
+            int idx = chosen.front();
+            if (idx >= 0 && idx < (int)gCfg.groups[gi].items.size()) {
+                std::wstring p = desk::utf8_to_wide(gCfg.groups[gi].items[idx].path);
+                if (!launch_pic_app(p)) show_image_viewer(p);
+            }
+        }
         break;
     }
     case IDM_REVEAL_ITEM:
@@ -1941,6 +2028,9 @@ static void handle_menu_command(int id) {
     case IDM_PURE_MODE:
         PostMessageW(gMain, WM_TOGGLE_PURE, 0, 0);
         break;
+    case IDM_CHECK_UPDATE:
+        start_update_check(false);
+        break;
     case IDM_EXIT:
         // Defer with PostMessage so the TrackPopupMenuEx nested modal loop unwinds
         // first. DefWindowProc(WM_CLOSE) -> DestroyWindow -> WM_DESTROY ->
@@ -1979,13 +2069,13 @@ static void show_tray_menu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_ARRANGE, L"自动排列框内图标");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE,
+                gUpdTag.empty() ? L"检查更新…" : L"检查更新（有新版本）…");
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
     POINT pt; GetCursorPos(&pt);
     SetForegroundWindow(gMain);
-    TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-                     pt.x, pt.y, gMain, nullptr);
-    DestroyMenu(menu);
+    track_menu(menu, gMain, pt.x, pt.y, TPM_RIGHTBUTTON);
 }
 
 // ---------------------------------------------------------------------------
@@ -2004,6 +2094,215 @@ static void move_ghost(POINT pt) { aim_ghost(pt); }
 static void hide_ghost() {
     gGhostAnim.active = false;
     if (gGhost) ShowWindow(gGhost, SW_HIDE);
+}
+
+// ---------------------------------------------------------------------------
+// Built-in image viewer
+// ---------------------------------------------------------------------------
+// A machine can end up with no registered photo app at all (the default handler
+// is left pointing at an uninstalled program), and then a PNG just refuses to
+// open. This window decodes the file with GDI+ and always works.
+static HWND gViewer = nullptr;
+static Gdiplus::Image* gViewerImage = nullptr;
+static std::wstring gViewerPath;
+static float gViewerZoom = 0.0f;   // 0 = shrink to fit the window
+
+static float viewer_fit(HWND hwnd) {
+    RECT rc{}; GetClientRect(hwnd, &rc);
+    if (!gViewerImage || rc.right <= 0 || rc.bottom <= 0) return 1.0f;
+    float iw = (float)gViewerImage->GetWidth();
+    float ih = (float)gViewerImage->GetHeight();
+    if (iw <= 0.0f || ih <= 0.0f) return 1.0f;
+    return std::min((float)rc.right / iw, (float)rc.bottom / ih);
+}
+
+static void viewer_paint(HWND hwnd) {
+    PAINTSTRUCT ps{};
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT rc{}; GetClientRect(hwnd, &rc);
+    int w = std::max(1, (int)rc.right), h = std::max(1, (int)rc.bottom);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP canvas = CreateCompatibleBitmap(dc, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, canvas);
+    {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        Gdiplus::SolidBrush bg(Gdiplus::Color(255, 18, 20, 24));
+        g.FillRectangle(&bg, 0, 0, w, h);
+        if (gViewerImage) {
+            float z = gViewerZoom > 0.0f ? gViewerZoom : viewer_fit(hwnd);
+            float iw = (float)gViewerImage->GetWidth() * z;
+            float ih = (float)gViewerImage->GetHeight() * z;
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.DrawImage(gViewerImage, Gdiplus::RectF(((float)w - iw) / 2.0f,
+                                                    ((float)h - ih) / 2.0f, iw, ih));
+        } else {
+            Gdiplus::Font f(L"Microsoft YaHei UI", 14.0f, Gdiplus::FontStyleRegular,
+                            Gdiplus::UnitPixel);
+            Gdiplus::SolidBrush tb(Gdiplus::Color(255, 170, 176, 188));
+            g.DrawString(L"图片加载失败", -1, &f, Gdiplus::PointF(24.0f, 24.0f), &tb);
+        }
+    }
+    BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(canvas);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static void viewer_zoom_by(HWND hwnd, float factor) {
+    float base = gViewerZoom > 0.0f ? gViewerZoom : viewer_fit(hwnd);
+    gViewerZoom = std::clamp(base * factor, 0.05f, 8.0f);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT:
+        viewer_paint(hwnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+        if (wp == L'0') { gViewerZoom = 0.0f; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (wp == VK_OEM_PLUS || wp == VK_ADD) { viewer_zoom_by(hwnd, 1.25f); return 0; }
+        if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) { viewer_zoom_by(hwnd, 0.8f); return 0; }
+        break;
+    case WM_MOUSEWHEEL: {
+        int steps = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+        if (steps != 0) viewer_zoom_by(hwnd, steps > 0 ? 1.15f : 1.0f / 1.15f);
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK:
+        gViewerZoom = gViewerZoom > 0.0f ? 0.0f : 1.0f;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_RBUTTONUP:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize.x = 260;
+        mm->ptMinTrackSize.y = 200;
+        return 0;
+    }
+    case WM_DESTROY:
+        delete gViewerImage;
+        gViewerImage = nullptr;
+        if (gViewer == hwnd) gViewer = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void show_image_viewer(const std::wstring& path) {
+    if (path.empty()) return;
+    if (gViewer) { DestroyWindow(gViewer); gViewer = nullptr; }
+    delete gViewerImage;
+    gViewerImage = nullptr;
+
+    gViewerImage = Gdiplus::Image::FromFile(path.c_str());
+    if (!gViewerImage || gViewerImage->GetLastStatus() != Gdiplus::Ok) {
+        delete gViewerImage;
+        gViewerImage = nullptr;
+        std::wstring msg = L"内置看图打不开这个文件：\n" + path +
+                           L"\n\n文件可能已损坏，或者不是受支持的图片格式。";
+        MessageBoxW(gMain, msg.c_str(), L"XiaoU Desk", MB_ICONWARNING);
+        return;
+    }
+
+    gViewerPath = path;
+    gViewerZoom = 0.0f;
+    RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int aw = std::max(320, (int)(wa.right - wa.left));
+    int ah = std::max(240, (int)(wa.bottom - wa.top));
+    int ww = std::min(1120, (int)(aw * 0.72f));
+    int wh = std::min(800, (int)(ah * 0.72f));
+    int wx = wa.left + (aw - ww) / 2;
+    int wy = wa.top + (ah - wh) / 2;
+
+    gViewer = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS_VIEWER, L"",
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME |
+                              WS_CLIPCHILDREN | WS_VISIBLE,
+                              wx, wy, ww, wh, nullptr, nullptr, gInst, nullptr);
+    if (!gViewer) return;
+    std::wstring title = desk::display_name(path) +
+                         L" — 内置看图（滚轮缩放 · 双击 1:1 · Esc 关闭）";
+    SetWindowTextW(gViewer, title.c_str());
+    ShowWindow(gViewer, SW_SHOWNORMAL);
+    SetForegroundWindow(gViewer);
+    SetFocus(gViewer);
+}
+
+// 「小U看图」是独立的看图程序（图片扩展包）。优先交给它，找不到才用内置预览。
+// 查找顺序：本程序同目录 → %LOCALAPPDATA%\XiaoU Desk → 注册表 ProgId 登记的命令行。
+static std::wstring find_pic_app() {
+    wchar_t self[MAX_PATH * 2]{};
+    if (GetModuleFileNameW(nullptr, self, MAX_PATH * 2)) {
+        std::wstring dir(self);
+        size_t slash = dir.find_last_of(L'\\');
+        if (slash != std::wstring::npos) {
+            dir.resize(slash);
+            std::wstring cand = dir + L"\\XiaoUPic.exe";
+            if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+        }
+    }
+    wchar_t lad[MAX_PATH * 2]{};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH * 2) > 0) {
+        std::wstring cand = std::wstring(lad) + L"\\XiaoU Desk\\XiaoUPic.exe";
+        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+    }
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\XiaoUPic.Image\\shell\\open\\command",
+                      0, KEY_READ, &key) == ERROR_SUCCESS) {
+        wchar_t val[MAX_PATH * 2]{};
+        DWORD sz = sizeof(val), type = 0;
+        std::wstring exe;
+        if (RegQueryValueExW(key, nullptr, nullptr, &type, (BYTE*)val, &sz) == ERROR_SUCCESS) {
+            exe = val;
+            if (!exe.empty() && exe[0] == L'"') {
+                size_t e = exe.find(L'"', 1);
+                if (e != std::wstring::npos) exe = exe.substr(1, e - 1);
+            } else {
+                exe = exe.substr(0, exe.find(L' '));
+            }
+        }
+        RegCloseKey(key);
+        if (!exe.empty() && GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) return exe;
+    }
+    return std::wstring();
+}
+
+static bool launch_pic_app(const std::wstring& path) {
+    std::wstring exe = find_pic_app();
+    if (exe.empty()) return false;
+    std::wstring cmd = L"\"" + exe + L"\" \"" + path + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// One entry point for "open this icon": images go to 小U看图（独立程序），
+// 没有安装它时才退回内置预览；其他文件走 shell。
+static void open_item_path(const std::wstring& path) {
+    if (path.empty()) return;
+    if (desk::is_image_path(path)) {
+        if (launch_pic_app(path)) return;
+        show_image_viewer(path);
+        return;
+    }
+    if (desk::launch(path)) return;
+    std::wstring msg = L"打不开这个文件：\n" + path +
+                       L"\n\n系统里没有能打开它的程序。可以试试在右键菜单里选择「打开方式」。";
+    MessageBoxW(gMain, msg.c_str(), L"XiaoU Desk", MB_ICONWARNING);
 }
 
 // All frames whose window contains this screen point (for stacked frames).
@@ -2042,9 +2341,7 @@ static void pick_drop_target_from_pending() {
             AppendMenuW(menu, MF_STRING, IDM_ASSIGN_BASE + fi * 100 + (int)t, b);
         }
     SetForegroundWindow(gFrames.empty() ? gMain : gFrames[0].hwnd);
-    TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON,
-                     screen.x, screen.y, gMain, nullptr);
-    DestroyMenu(menu);
+    track_menu(menu, gMain, screen.x, screen.y, TPM_LEFTBUTTON);
     gDrop.active = false;
     set_drop_highlight({});
     redraw_all();
@@ -2257,7 +2554,7 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                        abs(screen.y - gLastClickPt.y) <= 8;
             gLastClickTime = now; gLastClickPt = screen; gLastClickItem = idx;
             if (dbl) {
-                desk::launch(desk::utf8_to_wide(gCfg.groups[gi].items[idx].path));
+                open_item_path(desk::utf8_to_wide(gCfg.groups[gi].items[idx].path));
                 f->dragIndex = -1; f->dragActive = false; f->clickCollapse = false;
                 redraw(*f);
                 return 0;
@@ -3164,6 +3461,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         wcscpy_s(ni.szTip, L"XiaoU Desk \u00b7 \u5c0fU\u684c\u9762");
         Shell_NotifyIconW(NIM_ADD, &ni);
         RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT, 'D');
+        upd::cleanup_old();
+        start_update_check(true);  // 启动时静默查一次，有新版本才弹托盘气泡
         return 0;
     }
     case WM_TRAYICON:
@@ -3176,6 +3475,64 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         handle_menu_command(LOWORD(wp));
         return 0;
     case WM_TOGGLE_PURE: toggle_pure_mode(); return 0;
+    case WM_UPDATE_RESULT: {
+        int mode = (int)wp;
+        gUpdBusy = false;
+        if (!gUpdOk) {
+            if (mode != 2)
+                MessageBoxW(nullptr, (L"没能查到最新版本。\n\n" + gUpdErr).c_str(),
+                            L"XiaoU Desk · 更新", MB_OK | MB_ICONWARNING);
+            return 0;
+        }
+        if (upd::compare_version(gUpdLatest.tag, upd::kVersion) <= 0) {
+            gUpdTag.clear();
+            if (mode != 2)
+                MessageBoxW(nullptr, (std::wstring(L"已经是最新版本 v") + upd::kVersion).c_str(),
+                            L"XiaoU Desk · 更新", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        gUpdTag = gUpdLatest.tag;
+        if (mode == 2) {
+            // 后台查到新版：托盘气泡提示一次，不打断操作
+            NOTIFYICONDATAW ni{};
+            ni.cbSize = sizeof(ni);
+            ni.hWnd = hwnd;
+            ni.uID = 1;
+            ni.uFlags = NIF_INFO;
+            ni.dwInfoFlags = NIIF_INFO;
+            wcscpy_s(ni.szInfoTitle, L"XiaoU Desk 有新版本");
+            swprintf_s(ni.szInfo, L"最新 %ls，右键托盘图标选「检查更新…」即可升级",
+                       gUpdTag.c_str());
+            Shell_NotifyIconW(NIM_MODIFY, &ni);
+            return 0;
+        }
+        std::wstring msg = L"当前版本 v" + std::wstring(upd::kVersion) + L"\n最新版本 " +
+                           gUpdTag +
+                           L"\n\n现在下载并更新吗？装好后 XiaoU Desk 会自动重启，"
+                           L"桌面收纳与配置都不受影响。";
+        if (MessageBoxW(nullptr, msg.c_str(), L"XiaoU Desk · 发现新版本",
+                        MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+            gUpdBusy = true;
+            CreateThread(nullptr, 0, update_apply_thread, nullptr, 0, nullptr);
+        }
+        return 0;
+    }
+    case WM_UPDATE_DONE: {
+        gUpdBusy = false;
+        if (!wp) {
+            MessageBoxW(nullptr, (L"下载新版本失败。\n\n" + gUpdErr).c_str(),
+                        L"XiaoU Desk · 更新失败", MB_OK | MB_ICONWARNING);
+            return 0;
+        }
+        std::wstring tmp = upd::temp_file(L"XiaoUDesk.new.exe");
+        std::wstring err;
+        if (upd::replace_self_and_restart(tmp, &err)) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);  // 更新器在本进程退出后拉起新版
+            return 0;
+        }
+        MessageBoxW(nullptr, err.c_str(), L"XiaoU Desk · 更新失败", MB_OK | MB_ICONERROR);
+        return 0;
+    }
     case WM_CHECK_DBL: {
         POINT pt = { (int)wp, (int)lp };
         if (desk::is_empty_desktop_point(pt) && frames_at(pt).empty() &&
@@ -3202,6 +3559,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case ACT_RESTORE:
             restore_desktop_now();
+            break;
+        case ACT_VIEW:
+            if (!gLaunchViewPath.empty()) show_image_viewer(gLaunchViewPath);
             break;
         default:
             break;
@@ -3230,6 +3590,9 @@ static int parse_launch_action() {
             else if (_wcsicmp(argv[i], L"/collect") == 0) action = ACT_COLLECT;
             else if (_wcsicmp(argv[i], L"/library") == 0) action = ACT_LIBRARY;
             else if (_wcsicmp(argv[i], L"/restore") == 0) action = ACT_RESTORE;
+            else if (_wcsicmp(argv[i], L"/view") == 0) {
+                if (i + 1 < argc) { gLaunchViewPath = argv[++i]; action = ACT_VIEW; }
+            }
         }
         LocalFree(argv);
     }
@@ -3282,6 +3645,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     reg(CLASS_RENAME, RenameProc);
     reg(CLASS_GHOST, DefWindowProcW);
     reg(CLASS_GUIDE, DefWindowProcW);
+    reg(CLASS_VIEWER, ViewerProc);
 
     gCfg = load_config();
     if (!gCfg.initialized || gCfg.frames.empty()) first_run_setup();
