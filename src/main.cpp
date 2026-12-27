@@ -2655,9 +2655,23 @@ static void rebuild_frames() {
 
 static void toggle_pure_mode() {
     gPureMode = !gPureMode;
-    for (auto& f : gFrames) ShowWindow(f.hwnd, gPureMode ? SW_HIDE : SW_SHOWNA);
-    if (gPureMode) desk::set_native_icons_visible(false);
-    else refresh_native_icon_visibility();
+    for (auto& f : gFrames) {
+        ShowWindow(f.hwnd, gPureMode ? SW_HIDE : SW_SHOWNA);
+        // Layered frames are painted with UpdateLayeredWindow rather than
+        // WM_PAINT, so a hidden frame needs an explicit repaint when shown
+        // again.  Without this the frame is "visible" but its layered content
+        // is empty after leaving pure mode.
+        if (!gPureMode) position_frame(f);
+    }
+    if (gPureMode) {
+        desk::set_native_icons_visible(false);
+    } else {
+        // The double-click / pure-mode toggle controls the organizer and the
+        // native desktop icons together.  Do not let "hide system icons when
+        // the desktop is empty" keep the icons hidden when the user switches
+        // the organizer back on.
+        desk::set_native_icons_visible(true);
+    }
 }
 
 static void classify_all() {
