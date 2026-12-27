@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/license-MIT-green" alt="license" />
     <img src="https://img.shields.io/badge/runtime-none-blue" alt="no runtime" />
   </p>
-  <p><b>XiaoU Studio</b> · v1.3.0</p>
+  <p><b>XiaoU Studio</b> · v1.3.1</p>
 </div>
 
 ---
@@ -122,7 +122,8 @@ C++17 + Win32 API 原生实现，**不依赖 Python / .NET / Qt、不写 `%TEMP%
 | 右键框空白 | 桌面背景 Shell 菜单 + 移入图标（从桌面）/ 自动排列 / 主题 / 透明度 / 新建框 / 纯净模式 |
 | 桌面空白处右键 | Windows 原生桌面菜单中出现 XiaoU Desk 子菜单（打开 / 打开设置 / 收纳桌面项目 / 打开收纳库 / 全部移出到桌面…） |
 | 托盘图标 | 设置、桌面项目（收纳桌面项目 / 打开收纳库 / 全部移出到桌面）、切换框、新建框、纯净模式、退出 |
-| 双击桌面空白 / `Ctrl+Shift+D` | 纯净壁纸模式 |
+| 双击桌面空白 / `Ctrl+Shift+D` | 纯净壁纸模式；只有真正空白桌面双击才切换，双击桌面图标或框内图标只会打开它 |
+| 双击桌面图标 / 框内图标 | 打开文件 / 程序 / 文件夹，不会误触纯净模式 |
 
 ## 构建
 

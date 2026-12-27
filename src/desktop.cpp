@@ -495,6 +495,55 @@ bool is_empty_desktop_point(POINT pt) {
            std::wstring(cls) == L"Progman" || std::wstring(cls) == L"WorkerW";
 }
 
+bool is_desktop_icon_point(POINT pt) {
+    // When native icons are hidden, cells still exist in Explorer's view, but
+    // the user cannot be clicking a visible icon.
+    if (!native_icons_visible()) return false;
+    HWND lv = find_listview();
+    if (!lv) return false;
+    POINT client = pt;
+    ScreenToClient(lv, &client);
+    IFolderView2* fv = desktop_folder_view();
+    if (!fv) return false;
+
+    POINT spacing{};
+    if (FAILED(fv->GetSpacing(&spacing)) || spacing.x <= 0 || spacing.y <= 0) {
+        spacing.x = GetSystemMetrics(SM_CXICONSPACING);
+        spacing.y = GetSystemMetrics(SM_CYICONSPACING);
+    }
+    if (spacing.x <= 0) spacing.x = 76;
+    if (spacing.y <= 0) spacing.y = 98;
+
+    bool hit = false;
+    IShellItemArray* arr = nullptr;
+    if (SUCCEEDED(fv->Items(SVGIO_ALLVIEW, IID_IShellItemArray, (void**)&arr)) && arr) {
+        DWORD count = 0;
+        arr->GetCount(&count);
+        for (DWORD i = 0; i < count && !hit; ++i) {
+            IShellItem* item = nullptr;
+            if (FAILED(arr->GetItemAt(i, &item)) || !item) continue;
+            SFGAOF attrs = 0;
+            bool hidden = SUCCEEDED(item->GetAttributes(SFGAO_HIDDEN, &attrs)) &&
+                          (attrs & SFGAO_HIDDEN) != 0;
+            if (!hidden) {
+                PIDLIST_ABSOLUTE pidl = nullptr;
+                if (SUCCEEDED(SHGetIDListFromObject(item, &pidl)) && pidl) {
+                    POINT pos{};
+                    if (SUCCEEDED(fv->GetItemPosition(ILFindLastID(pidl), &pos)) &&
+                        client.x >= pos.x && client.x < pos.x + spacing.x &&
+                        client.y >= pos.y && client.y < pos.y + spacing.y)
+                        hit = true;
+                    CoTaskMemFree(pidl);
+                }
+            }
+            item->Release();
+        }
+        arr->Release();
+    }
+    fv->Release();
+    return hit;
+}
+
 bool position_desktop_icons(const std::vector<std::wstring>& paths, POINT screenPoint) {
     if (paths.empty()) return false;
     HWND lv = find_listview();

@@ -1865,6 +1865,7 @@ static void hide_ghost() {
 static std::vector<int> frames_at(POINT pt) {
     std::vector<int> out;
     for (auto& f : gFrames) {
+        if (!IsWindowVisible(f.hwnd)) continue;
         RECT rc{}; GetWindowRect(f.hwnd, &rc);
         if (PtInRect(&rc, pt)) out.push_back(f.frameIndex);
     }
@@ -2930,7 +2931,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TOGGLE_PURE: toggle_pure_mode(); return 0;
     case WM_CHECK_DBL: {
         POINT pt = { (int)wp, (int)lp };
-        if (desk::is_empty_desktop_point(pt)) toggle_pure_mode();
+        if (desk::is_empty_desktop_point(pt) && frames_at(pt).empty() &&
+            !desk::is_desktop_icon_point(pt))
+            toggle_pure_mode();
         return 0;
     }
     case WM_REFRESH_ALL: rebuild_frames(); return 0;

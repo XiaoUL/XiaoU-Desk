@@ -48,6 +48,7 @@ bool position_desktop_icons(const std::vector<std::wstring>& paths, POINT screen
 
 // Screen point is over the bare desktop (used for double-click pure mode).
 bool is_empty_desktop_point(POINT pt);
+bool is_desktop_icon_point(POINT pt);
 
 // Real Windows shell context menu for a file, merged into an existing popup menu.
 // Commands occupy ids [base, base+1000). Forward menu messages through handle().
