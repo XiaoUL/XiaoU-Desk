@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/license-MIT-green" alt="license" />
     <img src="https://img.shields.io/badge/runtime-none-blue" alt="no runtime" />
   </p>
-  <p><b>XiaoU Studio</b> · v1.3.4</p>
+  <p><b>XiaoU Studio</b> · v1.3.6</p>
 </div>
 
 ---
@@ -127,7 +127,7 @@ C++17 + Win32 API 原生实现，**不依赖 Python / .NET / Qt、不写 `%TEMP%
 | 右键图标 | Windows 原生菜单（多选时为整个选择）+ 重命名 / 分配 / 移出到桌面 / 复制路径 |
 | 右键框空白 | 桌面背景 Shell 菜单 + 移入图标（从桌面）/ 自动排列 / 主题 / 透明度 / 新建框 / 纯净模式 |
 | 桌面空白处右键 | Windows 原生桌面菜单中出现 XiaoU Desk 子菜单（打开 / 打开设置 / 收纳桌面项目 / 打开收纳库 / 全部移出到桌面…） |
-| 托盘图标 | 设置、桌面项目（收纳桌面项目 / 打开收纳库 / 全部移出到桌面）、切换框、新建框、纯净模式、退出 |
+| 托盘图标 | 设置、桌面项目（收纳桌面项目 / 打开收纳库 / 全部移出到桌面）、切换框、新建框、纯净模式、检查更新、退出 |
 | 双击桌面空白 / `Ctrl+Shift+D` | 同时显示/隐藏收纳框和 Windows 原生桌面图标；双击桌面图标或框内图标只会打开它，不会误触切换 |
 | 双击桌面图标 / 框内图标 | 打开文件 / 程序 / 文件夹，不会误触纯净模式 |
 
@@ -149,7 +149,7 @@ installer\build_setup.bat      :: 编译主程序 + XiaoUDesk-Setup.exe 安装�
 ```bash
 windres -i src/app.rc -o src/app_res.o --include-dir=src -O coff
 g++ -std=c++17 -O2 -municode -mwindows -static -o XiaoUDesk.exe \
-  src/main.cpp src/desktop.cpp src/config.cpp src/ui.cpp src/settings.cpp src/xui.cpp src/app_res.o \
+  src/main.cpp src/desktop.cpp src/config.cpp src/ui.cpp src/settings.cpp src/xui.cpp src/update.cpp src/app_res.o \
   -lgdiplus -lcomctl32 -lshell32 -lole32 -lcomdlg32 -luuid -lwinhttp
 
 windres -i installer/setup.rc -o installer/setup_res.o --include-dir=installer --include-dir=src -O coff
@@ -170,6 +170,7 @@ g++ -std=c++17 -O2 -municode -mwindows -static -o XiaoUDesk-Setup.exe \
 | `src/config.cpp/.hpp` | 数据模型、JSON 持久化、默认分类规则、按文件类型/文件夹分类、规则文件导入导出、桌面项目移入收纳库与还原 |
 | `src/settings.cpp/.hpp` | 分栏设置中心：GDI+ 自绘导航与卡片、六栏目分页、外观 / 分类 / 常规配置、赞助 / 关于 / 创作者页 |
 | `src/json.hpp` | 轻量 JSON 解析 |
+| `src/update.cpp/.hpp` | 自更新：查 GitHub Release、比较版本、下载并替换自身后重启 |
 | `src/app.rc` / `src/resource.h` | 图标与 VERSIONINFO 资源 |
 | `installer/setup.cpp` / `setup.rc` / `setup.manifest` | 原生安装向导与卸载器（windres 内嵌 exe + ico） |
 | `assets/` | logo（PNG / 多尺寸 ICO / SVG） |

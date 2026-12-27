@@ -22,7 +22,7 @@ if errorlevel 1 (
 echo [2/2] Compiling XiaoUDesk.exe...
 g++ -std=c++17 -O2 -municode -mwindows -static ^
     -o XiaoUDesk.exe ^
-    src\main.cpp src\desktop.cpp src\config.cpp src\ui.cpp src\settings.cpp src\xui.cpp src\app_res.o ^
+    src\main.cpp src\desktop.cpp src\config.cpp src\ui.cpp src\settings.cpp src\xui.cpp src\update.cpp src\app_res.o ^
     -lgdiplus -lcomctl32 -lshell32 -lole32 -lcomdlg32 -luuid -lwinhttp
 if errorlevel 1 (
     echo [ERROR] Compile failed
