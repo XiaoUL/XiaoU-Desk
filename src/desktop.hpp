@@ -80,4 +80,9 @@ HICON small_icon_for(const std::wstring& path);
 bool auto_start_enabled();
 void set_auto_start(bool on);
 
+// Register the "XiaoU Desk" submenu on the desktop background context menu
+// (HKCU\Software\Classes\DesktopBackground\Shell). The commands use the app's
+// /show, /settings, /collect, /library and /restore switches.
+void register_desktop_context_menu();
+
 } // namespace desk

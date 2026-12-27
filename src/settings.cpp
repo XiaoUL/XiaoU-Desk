@@ -679,7 +679,7 @@ void draw_page(Graphics& g) {
     case PAGE_ABOUT:
         badge(g, L"XU", CONTENT_X, 120, 48, 48, 12, col(C_ACCENT), 15.0f);
         txt(g, L"XiaoU Desk · 小U桌面", CONTENT_X + 62, 122, 400, 26, 16.0f, true, C_TEXT);
-        txt(g, L"版本 1.2.9 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
+        txt(g, L"版本 1.3.0 · by XiaoU Studio", CONTENT_X + 62, 150, 400, 20, 10.0f, false, C_SUB);
         ln(g, CONTENT_X, 188, CONTENT_R, 188, C_BORDER, 190);
         info_row(g, 204, L"实现", L"C++17 · Win32 API · GDI+");
         info_row(g, 230, L"窗口", L"独立分层窗口 · 逐像素 Alpha · 亚克力玻璃绘制");
@@ -689,7 +689,7 @@ void draw_page(Graphics& g) {
         txt(g, L"把桌面项目真实移动到收纳库，再用亚克力玻璃框显示：不删除、不重启 Explorer，\n"
                L"右键、拖拽、多标签叠加都尽量贴近 Windows 原生的手感。\n"
                L"默认按 聊天 / 游戏 / 文件夹 / 文档 / 图片 / 其他文件 分类，规则可导出分享。\n"
-               L"启动时会自动把桌面项目移入收纳库；移出的文件回到桌面后不会被自动抓回。\n"
+               L"图片显示缩略图，桌面右键有 XiaoU Desk 菜单；启动时自动收纳，移出的文件不会自动抓回。\n"
                L"收纳库位于 %LOCALAPPDATA%\\DesktopButler-Native\\Library（卸载后保留）。",
             CONTENT_X, 352, 610, 88, 10.0f, false, C_SUB);
         break;
@@ -734,7 +734,7 @@ void paint_all(Graphics& g, int w, int h) {
     g.FillPath(&logo, &lp);
     badge(g, L"XU", 24, 26, 36, 36, 10, Color(0, 255, 255, 255), 12.0f);
     txt(g, L"XiaoU Desk", 72, 26, 130, 24, 13.0f, true, 0xFFFFFF, StringAlignmentNear, true);
-    txt(g, L"设置中心  ·  v1.2.9", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
+    txt(g, L"设置中心  ·  v1.3.0", 72, 50, 130, 18, 9.0f, false, 0xAFC0D8, StringAlignmentNear, true);
     ln(g, 20, 88, 180, 88, 0xFFFFFF, 28);
 
     // nav items

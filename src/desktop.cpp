@@ -3,6 +3,7 @@
 #include <shobjidl.h>
 #include <shlguid.h>
 #include <exdisp.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <cwchar>
 #include <map>
@@ -132,6 +133,9 @@ HICON default_icon() {
 }
 
 } // namespace
+
+static bool is_preview_image(const std::wstring& path);
+static HICON image_thumbnail_icon(const std::wstring& path);
 
 // Get the shell folder view that belongs to the desktop. The desktop icons
 // themselves live in Explorer's process, so IFolderView2 is the only supported
@@ -303,6 +307,9 @@ HICON icon_for(const std::wstring& path) {
         }
     }
 
+    if (!icon && is_preview_image(path))
+        icon = image_thumbnail_icon(path);
+
     if (!icon) {
         SHFILEINFOW sfi{};
         DWORD_PTR r = SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX);
@@ -427,6 +434,57 @@ void set_native_icons_visible(bool visible) {
         RegSetValueExW(key, L"HideIcons", 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
         RegCloseKey(key);
     }
+}
+
+static bool is_preview_image(const std::wstring& path) {
+    static const wchar_t* exts[] = {
+        L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".apng", L".gif",
+        L".bmp", L".webp", L".tif", L".tiff", L".psd", L".psb", L".svg",
+        L".avif", L".heic", L".heif", L".ico", L".tga", L".dds", L".jp2",
+        L".j2k", L".raw", L".cr2", L".nef", L".dng"
+    };
+    std::wstring e = ext_of(path);
+    for (const wchar_t* x : exts) if (e == x) return true;
+    return false;
+}
+
+// Ask the shell for a real thumbnail, then letterbox it into a square HICON so
+// the tile renderer can keep drawing icons without a second code path.
+static HICON image_thumbnail_icon(const std::wstring& path) {
+    IShellItemImageFactory* factory = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr,
+                                           IID_IShellItemImageFactory, (void**)&factory)) || !factory)
+        return nullptr;
+    SIZE want{ 128, 128 };
+    HBITMAP hbm = nullptr;
+    HRESULT hr = factory->GetImage(want, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &hbm);
+    factory->Release();
+    if (FAILED(hr) || !hbm) return nullptr;
+
+    Gdiplus::Bitmap* src = Gdiplus::Bitmap::FromHBITMAP(hbm, nullptr);
+    if (!src || src->GetWidth() <= 0 || src->GetHeight() <= 0) {
+        if (src) delete src;
+        DeleteObject(hbm);
+        return nullptr;
+    }
+    const int side = 128;
+    Gdiplus::Bitmap canvas(side, side, PixelFormat32bppARGB);
+    HICON icon = nullptr;
+    if (canvas.GetLastStatus() == Gdiplus::Ok) {
+        Gdiplus::Graphics g(&canvas);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+        float sw = (float)src->GetWidth();
+        float sh = (float)src->GetHeight();
+        float scale = std::min((float)side / sw, (float)side / sh);
+        float dw = sw * scale, dh = sh * scale;
+        g.DrawImage(src, (float)(side - dw) / 2.0f, (float)(side - dh) / 2.0f, dw, dh);
+        if (canvas.GetHICON(&icon) != Gdiplus::Ok) icon = nullptr;
+    }
+    delete src;
+    DeleteObject(hbm);
+    return icon;
 }
 
 bool is_empty_desktop_point(POINT pt) {
@@ -715,6 +773,76 @@ void set_auto_start(bool on) {
         RegDeleteValueW(k, L"DesktopButler");
     }
     RegCloseKey(k);
+}
+
+static void reg_set_sz(HKEY key, const wchar_t* name, const std::wstring& value) {
+    RegSetValueExW(key, name, 0, REG_SZ, (const BYTE*)value.c_str(),
+                   (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+}
+
+static void add_desktop_verb(HKEY shell, const wchar_t* keyName,
+                             const wchar_t* label, const std::wstring& command) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(shell, keyName, 0, nullptr, 0, KEY_WRITE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS)
+        return;
+    reg_set_sz(key, L"MUIVerb", label);
+    HKEY cmd = nullptr;
+    if (RegCreateKeyExW(key, L"command", 0, nullptr, 0, KEY_WRITE, nullptr,
+                        &cmd, nullptr) == ERROR_SUCCESS) {
+        reg_set_sz(cmd, nullptr, command);
+        RegCloseKey(cmd);
+    }
+    RegCloseKey(key);
+}
+
+void register_desktop_context_menu() {
+    wchar_t exe[32768]{};
+    GetModuleFileNameW(nullptr, exe, 32768);
+    std::wstring exePath = exe;
+    std::wstring icon = L"\"" + exePath + L"\",0";
+
+    // Ensure the intermediate keys exist; HKCU\Software\Classes exists by
+    // default on all modern Windows versions.
+    HKEY base = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Classes\\DesktopBackground", 0, nullptr, 0, KEY_WRITE,
+            nullptr, &base, nullptr) != ERROR_SUCCESS)
+        return;
+    RegCloseKey(base);
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Classes\\DesktopBackground\\Shell", 0, nullptr, 0, KEY_WRITE,
+            nullptr, &base, nullptr) != ERROR_SUCCESS)
+        return;
+    RegCloseKey(base);
+
+    HKEY menu = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Classes\\DesktopBackground\\Shell\\XiaoUDesk", 0, nullptr, 0,
+            KEY_WRITE, nullptr, &menu, nullptr) != ERROR_SUCCESS)
+        return;
+    reg_set_sz(menu, nullptr, L"XiaoU Desk");
+    reg_set_sz(menu, L"MUIVerb", L"XiaoU Desk");
+    reg_set_sz(menu, L"SubCommands", L"");
+    reg_set_sz(menu, L"Icon", icon);
+    reg_set_sz(menu, L"Position", L"Top");
+
+    HKEY shell = nullptr;
+    if (RegCreateKeyExW(menu, L"shell", 0, nullptr, 0, KEY_WRITE, nullptr,
+                        &shell, nullptr) == ERROR_SUCCESS) {
+        add_desktop_verb(shell, L"01show", L"打开 XiaoU Desk",
+                         L"\"" + exePath + L"\" /show");
+        add_desktop_verb(shell, L"02settings", L"打开设置…",
+                         L"\"" + exePath + L"\" /settings");
+        add_desktop_verb(shell, L"03collect", L"收纳桌面项目到软件",
+                         L"\"" + exePath + L"\" /collect");
+        add_desktop_verb(shell, L"04library", L"打开收纳库",
+                         L"\"" + exePath + L"\" /library");
+        add_desktop_verb(shell, L"05restore", L"全部移出到桌面…",
+                         L"\"" + exePath + L"\" /restore");
+        RegCloseKey(shell);
+    }
+    RegCloseKey(menu);
 }
 
 } // namespace desk

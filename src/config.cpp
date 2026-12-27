@@ -319,7 +319,7 @@ static void apply_group_profile(AppConfig& cfg, const std::vector<DeskGroup>& pr
     int n = (int)cfg.groups.size();
     int oldN = (int)oldFrames.size();
     int target = oldN > 0 ? oldN : std::min(3, std::max(1, (n + 1) / 2));
-    int need = (n + 3) / 4;          // the tab strip shows at most four tabs
+    int need = (n + 5) / 6;          // the tab strip shows at most six tabs
     if (target < need) target = need;
     if (target > n) target = n;
 

@@ -39,6 +39,16 @@ static const wchar_t* CLASS_GUIDE = L"DesktopButlerNativeGuide";
 #define WM_CHECK_DBL   (WM_USER + 6)
 #define WM_OPEN_SETTINGS (WM_USER + 7)
 #define WM_PICK_DROP     (WM_USER + 8)
+#define WM_EXTERNAL_ACTION (WM_USER + 9)
+
+enum LaunchAction {
+    ACT_NONE = 0,
+    ACT_SHOW,
+    ACT_SETTINGS,
+    ACT_COLLECT,
+    ACT_LIBRARY,
+    ACT_RESTORE
+};
 
 #define IDM_ADD            1001
 #define IDM_ARRANGE        1002
@@ -145,6 +155,7 @@ static HINSTANCE gInst = nullptr;
 static HWND gMain = nullptr;
 static HWND gGhost = nullptr;
 static AppConfig gCfg;
+static int gStartupAction = ACT_NONE;
 static std::vector<Frame> gFrames;
 static std::vector<std::wstring> gAddCandidates;
 static HWND gAddList = nullptr;
@@ -996,8 +1007,8 @@ static void first_run_setup() {
         DeskItem di; di.path = desk::wide_to_utf8(p);
         gCfg.groups[gi].items.push_back(di);
     }
-    // Distribute the classified groups across a few independent frames; groups
-    // that share a frame become tabs (the "stacked frames" feature).
+    // Factory layout: one frame with the categories as tabs. If the user has
+    // more than six custom groups, flow into additional frames (six tabs each).
     std::vector<int> nonempty;
     for (size_t gi = 0; gi < gCfg.groups.size(); ++gi)
         if (!gCfg.groups[gi].items.empty()) nonempty.push_back((int)gi);
@@ -1005,24 +1016,28 @@ static void first_run_setup() {
     int screenW = (int)GetSystemMetrics(SM_CXSCREEN);
     int screenH = (int)GetSystemMetrics(SM_CYSCREEN);
     int x0 = 40, y0 = 48, gap = 28;
-    int maxFrames = std::max(1, (screenW - x0) / (ui::frame_width(4) + gap));
-    int frameCount = std::min(std::clamp((int)(nonempty.size() + 1) / 2, 1, 3), maxFrames);
-    int tabCount = 2;
-    int maxRows = (screenH - y0 - ui::content_top(tabCount) - ui::PAD_Y -
-                   ui::PAD_BOTTOM - ui::SHADOW) / ui::CELL_H;
-    maxRows = std::clamp(maxRows, 2, 8);
+    int needFrames = std::max(1, ((int)nonempty.size() + 5) / 6);
+    int maxFrames = std::max(1, (screenW - x0) / (ui::frame_width(5) + gap));
+    int frameCount = std::min(needFrames, maxFrames);
+    const int presets[] = { 0, 2, 3 };
+    int pos = 0, base = (int)nonempty.size() / frameCount;
+    int extra = (int)nonempty.size() % frameCount;
     for (int fi = 0; fi < frameCount; ++fi) {
         FrameCfg fr;
-        fr.cols = 4;
+        fr.cols = 5;
+        int count = base + (fi < extra ? 1 : 0);
         int maxItems = 0;
-        for (int k = fi; k < (int)nonempty.size(); k += frameCount) {
-            int gi = nonempty[k];
+        for (int k = 0; k < count && pos < (int)nonempty.size(); ++k, ++pos) {
+            int gi = nonempty[pos];
             fr.tabs.push_back(gi);
             maxItems = std::max(maxItems, (int)gCfg.groups[gi].items.size());
         }
         if (fr.tabs.empty()) continue;
+        int tabCount = std::min((int)fr.tabs.size(), 6);
+        int maxRows = (screenH - y0 - ui::content_top(tabCount) - ui::PAD_Y -
+                       ui::PAD_BOTTOM - ui::SHADOW) / ui::CELL_H;
+        maxRows = std::clamp(maxRows, 2, 8);
         fr.rows = std::clamp((maxItems + fr.cols - 1) / fr.cols, 2, maxRows);
-        const int presets[] = { 0, 2, 3 };
         fr.theme = presets[fi % 3];
         fr.x = x0 + fi * (ui::frame_width(fr.cols) + gap);
         fr.y = y0;
@@ -2921,6 +2936,27 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_REFRESH_ALL: rebuild_frames(); return 0;
     case WM_OPEN_ADD: open_add_dialog((int)wp); return 0;
     case WM_OPEN_SETTINGS: open_settings(); return 0;
+    case WM_EXTERNAL_ACTION:
+        switch ((int)wp) {
+        case ACT_SHOW:
+            if (gPureMode) toggle_pure_mode();
+            break;
+        case ACT_SETTINGS:
+            PostMessageW(hwnd, WM_OPEN_SETTINGS, 0, 0);
+            break;
+        case ACT_COLLECT:
+            ingest_desktop_now();
+            break;
+        case ACT_LIBRARY:
+            open_library_dir();
+            break;
+        case ACT_RESTORE:
+            restore_desktop_now();
+            break;
+        default:
+            break;
+        }
+        return 0;
     case WM_PICK_DROP: pick_drop_target_from_pending(); return 0;
     case WM_DESTROY: {
         NOTIFYICONDATAW ni{}; ni.cbSize = sizeof(ni); ni.hWnd = hwnd; ni.uID = 1;
@@ -2933,12 +2969,40 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static int parse_launch_action() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    int action = ACT_NONE;
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            if (_wcsicmp(argv[i], L"/show") == 0) action = ACT_SHOW;
+            else if (_wcsicmp(argv[i], L"/settings") == 0) action = ACT_SETTINGS;
+            else if (_wcsicmp(argv[i], L"/collect") == 0) action = ACT_COLLECT;
+            else if (_wcsicmp(argv[i], L"/library") == 0) action = ACT_LIBRARY;
+            else if (_wcsicmp(argv[i], L"/restore") == 0) action = ACT_RESTORE;
+        }
+        LocalFree(argv);
+    }
+    return action;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     (void)nCmdShow;
     gInst = hInst;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    int launchAction = parse_launch_action();
     HANDLE singleInstance = CreateMutexW(nullptr, FALSE, L"Local\\XiaoUDeskSingleInstance");
     if (singleInstance && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (launchAction != ACT_NONE) {
+            HWND main = nullptr;
+            for (int i = 0; i < 100 && !main; ++i) {
+                main = FindWindowW(CLASS_MAIN, nullptr);
+                if (!main) Sleep(50);
+            }
+            if (main) PostMessageW(main, WM_EXTERNAL_ACTION, launchAction, 0);
+            CloseHandle(singleInstance);
+            return 0;
+        }
         MessageBoxW(nullptr,
             L"已经有一个 XiaoU Desk 在运行了。\n\n请使用已打开的程序，或先关掉它再启动。",
             L"XiaoU Desk · 已有程序运行",
@@ -2946,11 +3010,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         CloseHandle(singleInstance);
         return 0;
     }
+    gStartupAction = launchAction;
     InitCommonControls();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     Gdiplus::GdiplusStartupInput gsi;
     Gdiplus::GdiplusStartup(&gGdiplusToken, &gsi, nullptr);
+    desk::register_desktop_context_menu();
 
     auto reg = [&](const wchar_t* name, WNDPROC proc, HICON icon = nullptr) {
         WNDCLASSEXW wc{};
@@ -2994,6 +3060,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         MessageBoxW(gMain, msg.c_str(), L"部分桌面项目未移入收纳库",
                     MB_OK | MB_ICONWARNING | MB_TOPMOST);
     }
+    if (gStartupAction != ACT_NONE)
+        PostMessageW(gMain, WM_EXTERNAL_ACTION, gStartupAction, 0);
     SetTimer(gMain, IDT_ZORDER, 300, nullptr);
     gMouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, hInst, 0);
 

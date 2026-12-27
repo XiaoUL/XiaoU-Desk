@@ -11,6 +11,7 @@
 #include <commctrl.h>
 #include <gdiplus.h>
 #include <winver.h>
+#include <shlwapi.h>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -32,7 +33,7 @@
 #define IDC_LAUNCH     1008
 
 static const wchar_t* APP_NAME  = L"XiaoU Desk";
-static const wchar_t* APP_VER   = L"1.2.9";
+static const wchar_t* APP_VER   = L"1.3.0";
 static const wchar_t* PUBLISHER = L"XiaoU Studio";
 static const wchar_t* UNINST_KEY =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XiaoU Desk";
@@ -413,6 +414,8 @@ static void do_uninstall_clean(const std::wstring& dir) {
     }
     reg_del_value(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
     reg_del_key(HKEY_CURRENT_USER, UNINST_KEY);
+    SHDeleteKeyW(HKEY_CURRENT_USER,
+                 L"Software\\Classes\\DesktopBackground\\Shell\\XiaoUDesk");
     delete_tree_files(dir);
     RemoveDirectoryW(dir.c_str());
 
@@ -760,7 +763,7 @@ static void paint_uninstall(HDC hdc) {
     SolidBrush white(Color(255, 255, 255, 255));
     SolidBrush pale(Color(220, 235, 245, 255));
     g.DrawString(L"卸载 XiaoU Desk", -1, &f1, PointF(90, 28), &white);
-    g.DrawString(L"v1.2.9  ·  by XiaoU Studio", -1, &f2, PointF(92, 58), &pale);
+    g.DrawString(L"v1.3.0  ·  by XiaoU Studio", -1, &f2, PointF(92, 58), &pale);
 
     SolidBrush card(Color(255, 255, 255, 255));
     GraphicsPath cp; rounded(cp, 28, 122, UW - 56, 116, 12);

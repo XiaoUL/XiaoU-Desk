@@ -85,7 +85,7 @@ void wrap_two_lines(Graphics& g, Font& f, const std::wstring& s, float maxW,
 int tab_width(int bw, int tabCount) {
     if (tabCount <= 1) return 0;
     int available = bw - PAD_X * 2;   // tab strip no longer hosts action buttons
-    int n = std::min(tabCount, 4);
+    int n = std::min(tabCount, 6);
     if (n < 1) n = 1;
     return std::max(S(48), available / n);
 }
@@ -175,7 +175,7 @@ int tab_at(int x, int y, int w, int tabCount) {
     if (tabCount <= 1 || y < TITLE_H || y >= TITLE_H + TAB_H) return TAB_NONE;
     int bw = w - SHADOW;
     int tw = tab_width(bw, tabCount);
-    int n = std::min(tabCount, 4);
+    int n = std::min(tabCount, 6);
     int left = PAD_X;
     for (int i = 0; i < n; ++i) {
         if (x >= left + i * tw && x < left + (i + 1) * tw) return i;
@@ -307,7 +307,7 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
         Pen sep(c(t.border, (BYTE)(t.dark ? 70 : 120)), 1.0f);
         g.DrawLine(&sep, (REAL)PAD_X, (REAL)(TITLE_H - 0.5f), (REAL)(bw - PAD_X), (REAL)(TITLE_H - 0.5f));
         int tw = tab_width(bw, tabCount);
-        int n = std::min(tabCount, 4);
+        int n = std::min(tabCount, 6);
         for (int i = 0; i < n; ++i) {
             const TabLabel& tl = tabs[i];
             int x = PAD_X + i * tw;
