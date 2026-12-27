@@ -77,6 +77,8 @@ struct Tile {
     HICON icon = nullptr;
     int col = 0;
     int row = 0;
+    float offsetX = 0.0f;   // temporary slide offset while making room
+    float offsetY = 0.0f;
 };
 
 struct TabLabel {

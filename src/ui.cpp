@@ -354,6 +354,11 @@ void draw_frame(HDC hdc, int w, int h, const std::wstring& title,
     for (size_t i = 0; i < tiles.size(); ++i) {
         const Tile& tile = tiles[i];
         RECT r = tile_rect(tile.col, tile.row, tabCount);
+        if (tile.offsetX != 0.0f || tile.offsetY != 0.0f) {
+            int ox = (int)std::lround(tile.offsetX);
+            int oy = (int)std::lround(tile.offsetY);
+            OffsetRect(&r, ox, oy);
+        }
         if (!animatingCollapse && r.bottom > bh) continue;
         bool hovered = ((int)i == hoverIndex);
         bool dragged = ((int)i == dragIndex);

@@ -68,6 +68,8 @@ enum LaunchAction {
 #define IDM_OPEN_LIBRARY   1016
 #define IDM_RESTORE_DESKTOP 1017
 #define IDM_RENAME_ITEM    1018
+#define IDM_NEW_FOLDER     1019
+#define IDM_NEW_TEXT       1020
 #define IDM_TAB_MOVE_BASE  2200   // move a tab into another frame
 #define IDM_MOVE_BASE       1600   // move selected item to group i (menu)
 #define IDM_THEME_BASE     1800
@@ -110,6 +112,13 @@ struct Frame {
     float landP = 1.0f;
     DWORD landT0 = 0;
     int scrollRow = 0;        // top visible row of the virtual grid (wheel scrolling)
+
+    // Smooth "make room" slide after inserting/reordering tiles in this frame.
+    // reorderFrom maps an item path to its cell before the operation; the draw
+    // code interpolates from that cell to the item's new cell.
+    float reorderP = 1.0f;
+    DWORD reorderT0 = 0;
+    std::map<std::string, POINT> reorderFrom;
 
     // Smooth collapse / expand. The target state is fr.collapsed; while this
     // runs the window height is interpolated and the frames below follow.
@@ -167,6 +176,7 @@ static int gMenuFrame = 0;
 static int gMenuItem = -1;
 static int gMenuGroup = -1;
 static int gMenuTab = -1;
+static POINT gMenuLocal{};
 static TabDragState gTabDrag;
 static bool gPureMode = false;
 
@@ -520,6 +530,19 @@ static void redraw(Frame& f) {
     std::vector<int> selectedTiles;
     if (gi >= 0) {
         tiles = tiles_for(gCfg.groups[gi], fr, &map, f.scrollRow);
+        if (f.reorderP < 0.999f && !f.reorderFrom.empty()) {
+            const int tabCount = (int)fr.tabs.size();
+            const float rem = 1.0f - f.reorderP;
+            for (size_t i = 0; i < tiles.size() && i < map.size(); ++i) {
+                const DeskItem& item = gCfg.groups[gi].items[map[i]];
+                auto it = f.reorderFrom.find(item.path);
+                if (it == f.reorderFrom.end()) continue;
+                RECT oldR = ui::tile_rect(it->second.x, it->second.y - f.scrollRow, tabCount);
+                RECT newR = ui::tile_rect(tiles[i].col, tiles[i].row, tabCount);
+                tiles[i].offsetX = (float)(oldR.left - newR.left) * rem;
+                tiles[i].offsetY = (float)(oldR.top - newR.top) * rem;
+            }
+        }
         for (size_t i = 0; i < map.size(); ++i) {
             if (map[i] == f.hoverIndex) hover = (int)i;
             if (map[i] == f.dragIndex && f.dragActive) drag = (int)i;
@@ -713,7 +736,8 @@ static bool anim_busy() {
     if (gGhostAnim.active) return true;
     if (gGuideSt.alpha > 0.001f) return true;
     for (auto& f : gFrames)
-        if (f.collapseAnim || f.pulse > 0.001f || f.landP < 0.999f) return true;
+        if (f.collapseAnim || f.pulse > 0.001f || f.landP < 0.999f ||
+            f.reorderP < 0.999f) return true;
     return false;
 }
 static void ensure_anim_timer() {
@@ -877,6 +901,12 @@ static void anim_tick() {
             float p = clamp01((float)(now - f.landT0) / 250.0f);
             f.landP = ease_out(p);
             if (p >= 1.0f) { f.landP = 1.0f; f.landTile = -1; }
+            changed = true;
+        }
+        if (f.reorderP < 1.0f) {
+            float p = clamp01((float)(now - f.reorderT0) / 220.0f);
+            f.reorderP = ease_out(p);
+            if (p >= 1.0f) { f.reorderP = 1.0f; f.reorderFrom.clear(); }
             changed = true;
         }
         if (changed) redraw(f);
@@ -1296,6 +1326,8 @@ static void show_group_menu(HWND hwnd, int fi, POINT pt) {
     gMenuFrame = fi;
     gMenuItem = -1;
     gMenuTab = -1;
+    gMenuLocal = pt;
+    ScreenToClient(hwnd, &gMenuLocal);
     if (fi >= (int)gCfg.frames.size()) return;
     const FrameCfg& fr = gCfg.frames[fi];
     gMenuGroup = active_tab_group(fr);
@@ -1307,6 +1339,10 @@ static void show_group_menu(HWND hwnd, int fi, POINT pt) {
     bool shell = desk::build_desktop_menu(menu, IDM_SHELL_BASE, gShell);
     if (shell) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_ADD, L"＋ 移入图标（从桌面）…");
+    HMENU newInFrame = CreateMenu();
+    AppendMenuW(newInFrame, MF_STRING, IDM_NEW_FOLDER, L"文件夹");
+    AppendMenuW(newInFrame, MF_STRING, IDM_NEW_TEXT, L"文本文档");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)newInFrame, L"在框内新建");
     AppendMenuW(menu, MF_STRING, IDM_ARRANGE, L"自动排列图标(D)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -1413,6 +1449,7 @@ static void ingest_desktop_now();
 static void restore_desktop_now();
 static void open_library_dir();
 static void rename_selected_item();
+static void create_new_in_frame(int fi, bool folder);
 static void rename_group_by_index(int gi);
 static void rename_item_in_frame(int fi, int idx);
 
@@ -1604,6 +1641,108 @@ static void finish_drop_paths(int dstFrame, int tabIndex, POINT local,
     animate_landing(dstFrame, dstGroup);
 }
 
+// Reorder items inside the same frame.  Dropping onto an occupied cell inserts
+// the dragged items there (the row-major grid shifts to make room); dropping
+// into an empty cell moves them into that gap without disturbing the others.
+// The before/after cell map drives the short slide animation.
+static void reorder_within_frame(int fi, int gi, const std::vector<int>& rawDrag, POINT local) {
+    if (fi < 0 || fi >= (int)gCfg.frames.size()) return;
+    if (gi < 0 || gi >= (int)gCfg.groups.size()) return;
+    FrameCfg& fr = gCfg.frames[fi];
+    DeskGroup& g = gCfg.groups[gi];
+    Frame* f = frame_by_index(fi);
+    std::vector<int> drag = rawDrag;
+    std::sort(drag.begin(), drag.end());
+    drag.erase(std::unique(drag.begin(), drag.end()), drag.end());
+    if (drag.empty()) return;
+
+    std::map<std::string, POINT> oldCells;
+    for (const auto& it : g.items) oldCells[it.path] = { it.col, it.row };
+
+    std::vector<bool> isDrag(g.items.size(), false);
+    for (int i : drag) if (i >= 0 && i < (int)isDrag.size()) isDrag[i] = true;
+
+    std::vector<int> order;
+    order.reserve(g.items.size());
+    for (int i = 0; i < (int)g.items.size(); ++i) order.push_back(i);
+    auto cellKey = [&](int idx) -> long long {
+        const DeskItem& it = g.items[idx];
+        int col = std::clamp(it.col, 0, fr.cols - 1);
+        int row = std::max(0, it.row);
+        return (long long)row * fr.cols + col;
+    };
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        long long ka = cellKey(a), kb = cellKey(b);
+        return ka != kb ? ka < kb : a < b;
+    });
+
+    std::vector<int> remaining;
+    for (int i : order) if (!isDrag[i]) remaining.push_back(i);
+    std::vector<int> moved;
+    for (int i : order) if (isDrag[i]) moved.push_back(i);
+
+    const int tabCount = (int)fr.tabs.size();
+    POINT c = cell_at(local, tabCount);
+    int cursorCol = std::clamp((int)c.x, 0, fr.cols - 1);
+    int cursorRow = std::max(0, (int)c.y + (f ? f->scrollRow : 0));
+    long long cursorKey = (long long)cursorRow * fr.cols + cursorCol;
+    bool occupied = false;
+    for (int i : remaining) if (cellKey(i) == cursorKey) { occupied = true; break; }
+
+    std::vector<DeskItem> newItems;
+    if (occupied) {
+        // Place the block on the hovered cell (after the item that was there in
+        // the dense row-major sequence). Items in between slide to make room.
+        int insertAt = 0;
+        for (int i : remaining) if (cellKey(i) <= cursorKey) ++insertAt;
+        std::vector<int> newOrder;
+        newOrder.reserve(order.size());
+        newOrder.insert(newOrder.end(), remaining.begin(), remaining.begin() + insertAt);
+        newOrder.insert(newOrder.end(), moved.begin(), moved.end());
+        newOrder.insert(newOrder.end(), remaining.begin() + insertAt, remaining.end());
+        if (newOrder == order) { if (f) redraw(*f); return; }
+        newItems.reserve(newOrder.size());
+        for (int i : newOrder) newItems.push_back(g.items[i]);
+        for (int i = 0; i < (int)newItems.size(); ++i) {
+            newItems[i].col = i % fr.cols;
+            newItems[i].row = i / fr.cols;
+        }
+    } else {
+        // Empty target cell: keep every other icon where it is and put the
+        // dragged block into the free cells at the drop location.
+        std::vector<DeskItem> incoming;
+        incoming.reserve(moved.size());
+        for (int i : moved) incoming.push_back(g.items[i]);
+        for (int i = (int)drag.size() - 1; i >= 0; --i)
+            if (drag[i] >= 0 && drag[i] < (int)g.items.size())
+                g.items.erase(g.items.begin() + drag[i]);
+        place_incoming(g, fr, std::move(incoming), true, local, tabCount,
+                       f ? f->scrollRow : 0);
+    }
+
+    if (occupied) g.items = std::move(newItems);
+    if (fr.auto_rows) fit_rows(fr);
+    else auto_layout(g, fr);
+
+    if (f) {
+        if (gCfg.settings.animations) {
+            f->reorderFrom = std::move(oldCells);
+            f->reorderP = 0.0f;
+            f->reorderT0 = GetTickCount();
+            ensure_anim_timer();
+        } else {
+            f->reorderFrom.clear();
+            f->reorderP = 1.0f;
+        }
+        f->scrollRow = std::clamp(f->scrollRow, 0, scroll_limit(fr, g));
+    }
+    for (auto& ff : gFrames) clear_selection(ff);
+    save_config(gCfg);
+    if (f) position_frame(*f);
+    pulse_frame(fi);
+    redraw_all();
+}
+
 static void finish_drop(int dstFrame, int tabIndex, POINT local) {
     if (!gDrop.active) return;
     std::vector<std::wstring> paths = gDrop.paths;
@@ -1756,6 +1895,12 @@ static void handle_menu_command(int id) {
     }
     case IDM_RENAME_ITEM:
         rename_selected_item();
+        break;
+    case IDM_NEW_FOLDER:
+        create_new_in_frame(gMenuFrame, true);
+        break;
+    case IDM_NEW_TEXT:
+        create_new_in_frame(gMenuFrame, false);
         break;
     case IDM_RENAME_GROUP: {
         int gi = -1;
@@ -2289,6 +2434,11 @@ static LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (paths.empty()) { redraw(*f); return 0; }
                 POINT screen = local; ClientToScreen(hwnd, &screen);
                 std::vector<int> targets = frames_at(screen);
+                if (targets.size() == 1 && targets[0] == fi) {
+                    // Same frame: insert/reorder with the make-room animation.
+                    reorder_within_frame(fi, gi, drag, local);
+                    return 0;
+                }
                 auto local_in = [&](int tfi) {
                     Frame* tf = frame_by_index(tfi);
                     POINT p = screen;
@@ -2560,6 +2710,89 @@ static void rename_item_in_frame(int fi, int idx) {
     save_config(gCfg);
     Frame* f = frame_by_index(fi);
     if (f) position_frame(*f);
+}
+
+static void create_new_in_frame(int fi, bool folder) {
+    if (fi < 0 || fi >= (int)gCfg.frames.size()) return;
+    FrameCfg& fr = gCfg.frames[fi];
+    int gi = active_tab_group(fr);
+    if (gi < 0 || gi >= (int)gCfg.groups.size()) return;
+
+    wchar_t desktopBuf[32768]{};
+    SHGetFolderPathW(nullptr, CSIDL_DESKTOP, nullptr, SHGFP_TYPE_CURRENT, desktopBuf);
+    std::wstring desktop = desktopBuf;
+    std::wstring lib = library_dir() + L"\\User";
+    SHCreateDirectoryExW(nullptr, lib.c_str(), nullptr);
+
+    const std::wstring base = folder ? L"新建文件夹" : L"新建文本文档";
+    std::wstring libPath, deskPath, label;
+    auto exists = [](const std::wstring& p) {
+        return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+    };
+    for (int n = 1; n < 10000; ++n) {
+        label = n == 1 ? base : base + L" (" + std::to_wstring(n) + L")";
+        if (!folder) label += L".txt";
+        libPath = lib + L"\\" + label;
+        deskPath = desktop.empty() ? L"" : desktop + L"\\" + label;
+        if (!exists(libPath) && !exists(deskPath)) break;
+        libPath.clear();
+    }
+    if (libPath.empty()) {
+        MessageBoxW(gMain, L"无法生成不重复的新名称。", L"新建失败", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    if (folder) {
+        if (!CreateDirectoryW(libPath.c_str(), nullptr)) {
+            std::wstring msg = L"新建文件夹失败（错误 " + std::to_wstring(GetLastError()) + L"）";
+            MessageBoxW(gMain, msg.c_str(), L"新建文件夹", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    } else {
+        HANDLE h = CreateFileW(libPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            std::wstring msg = L"新建文本文档失败（错误 " + std::to_wstring(GetLastError()) + L"）";
+            MessageBoxW(gMain, msg.c_str(), L"新建文本文档", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        CloseHandle(h);
+    }
+
+    DeskGroup& g = gCfg.groups[gi];
+    DeskItem di;
+    di.path = desk::wide_to_utf8(libPath);
+    di.origin = desk::wide_to_utf8(deskPath);
+    Frame* f = frame_by_index(fi);
+    if (f && gMenuFrame == fi) {
+        int tabCount = (int)fr.tabs.size();
+        if (gMenuLocal.y >= ui::content_top(tabCount)) {
+            POINT c = cell_at(gMenuLocal, tabCount);
+            int col = std::clamp((int)c.x, 0, fr.cols - 1);
+            int row = std::max(0, (int)c.y + f->scrollRow);
+            bool occupied = false;
+            for (const auto& it : g.items)
+                if (it.col == col && it.row == row) { occupied = true; break; }
+            if (!occupied) { di.col = col; di.row = row; }
+        }
+    }
+    g.items.push_back(std::move(di));
+    int idx = (int)g.items.size() - 1;
+    if (fr.auto_rows) fit_rows(fr);
+    else auto_layout(g, fr);
+    if (f) {
+        f->selected = { idx };
+        f->selectionAnchor = idx;
+        f->clickCollapse = false;
+        f->clickCollapseIndex = -1;
+        int row = g.items[idx].row;
+        if (row >= f->scrollRow + fr.rows)
+            f->scrollRow = std::max(0, row - fr.rows + 1);
+    }
+    save_config(gCfg);
+    if (f) position_frame(*f);
+    animate_landing(fi, gi);
+    rename_item_in_frame(fi, idx);
 }
 
 static void rename_selected_item() {
